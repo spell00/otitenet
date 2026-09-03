@@ -1,9 +1,134 @@
 import math
 import pickle
 from argparse import Namespace
+import pandas as pd
 
 from otitenet.app import utils
 from otitenet.app.services.embedding_optimization_service import args_from_model_row
+
+
+def test_confusion_matrix_selector_keeps_all_heads_for_same_model():
+    from otitenet.app.pages.learned_embedding import _confusion_matrix_head_rows
+
+    heads = pd.DataFrame(
+        [
+            {"Model ID": 3980, "Head": "Ridge Classifier", "Valid MCC": 0.5715},
+            {"Model ID": 3980, "Head": "KNN k=7", "Valid MCC": 0.6220},
+            {"Model ID": 3980, "Head": "Linear SVC", "Valid MCC": 0.5900},
+        ]
+    )
+
+    rows = _confusion_matrix_head_rows(heads)
+
+    assert rows["Head"].tolist() == [
+        "KNN k=7",
+        "Linear SVC",
+        "Ridge Classifier",
+    ]
+    assert rows["Model ID"].tolist() == [3980, 3980, 3980]
+
+
+def test_confusion_matrix_rows_can_be_ranked_by_valid_auc():
+    from otitenet.app.pages.learned_embedding import _confusion_matrix_head_rows
+
+    heads = pd.DataFrame(
+        [
+            {"Model ID": 1, "Head": "MCC winner", "Valid MCC": 0.8, "Valid AUC": 0.7},
+            {"Model ID": 1, "Head": "AUC winner", "Valid MCC": 0.6, "Valid AUC": 0.9},
+        ]
+    )
+
+    rows = _confusion_matrix_head_rows(heads, "Valid AUC")
+
+    assert rows["Head"].tolist() == ["AUC winner", "MCC winner"]
+
+
+def test_confusion_matrix_models_rank_by_each_models_best_head():
+    from otitenet.app.pages.learned_embedding import _confusion_matrix_model_rows
+
+    heads = pd.DataFrame(
+        [
+            {"Model ID": 10, "Head": "KNN", "Valid MCC": 0.65, "Valid AUC": 0.95},
+            {"Model ID": 20, "Head": "Ridge", "Valid MCC": 0.80, "Valid AUC": 0.75},
+            {"Model ID": 10, "Head": "SVC", "Valid MCC": 0.70, "Valid AUC": 0.85},
+        ]
+    )
+
+    by_mcc = _confusion_matrix_model_rows(heads, "Valid MCC")
+    by_auc = _confusion_matrix_model_rows(heads, "Valid AUC")
+
+    assert by_mcc["Model ID"].tolist() == [20, 10]
+    assert by_mcc["Head"].tolist() == ["Ridge", "SVC"]
+    assert by_auc["Model ID"].tolist() == [10, 20]
+    assert by_auc["Head"].tolist() == ["KNN", "Ridge"]
+
+
+def test_cross_validated_heads_select_within_fold_and_sum_confusion_counts():
+    from otitenet.app.pages.learned_embedding import (
+        _aggregate_confusion_matrices,
+        _cross_validated_head_summary,
+        _cross_validation_head_winners,
+        _has_cross_validated_heads,
+    )
+
+    rows = pd.DataFrame(
+        [
+            {
+                "Model ID": 11,
+                "Architecture": "Siamese",
+                "Task": "four_classes_220726",
+                "Source Run Path": "logs/EXP_SIAMESE_R1_CV1_P0p5_S42/a",
+                "Head": "loser",
+                "Valid MCC": 0.4,
+                "Test MCC": 0.3,
+                "Valid Confusion Matrix": [[1, 1], [0, 2]],
+                "Valid Confusion Labels": ["Normal", "NotNormal"],
+                "Test Confusion Matrix": [[1, 0], [1, 2]],
+                "Test Confusion Labels": ["Normal", "NotNormal"],
+            },
+            {
+                "Model ID": 12,
+                "Architecture": "Siamese",
+                "Task": "four_classes_220726",
+                "Source Run Path": "logs/EXP_SIAMESE_R1_CV1_P0p5_S42/b",
+                "Head": "winner fold 1",
+                "Valid MCC": 0.8,
+                "Test MCC": 0.6,
+                "Valid Confusion Matrix": [[3, 1], [0, 4]],
+                "Valid Confusion Labels": ["Normal", "NotNormal"],
+                "Test Confusion Matrix": [[2, 1], [1, 4]],
+                "Test Confusion Labels": ["Normal", "NotNormal"],
+            },
+            {
+                "Model ID": 21,
+                "Architecture": "Siamese",
+                "Task": "four_classes_220726",
+                "Source Run Path": "logs/EXP_SIAMESE_R1_CV2_P0p5_S42/c",
+                "Head": "winner fold 2",
+                "Valid MCC": 0.7,
+                "Test MCC": 0.5,
+                "Valid Confusion Matrix": [[4, 0], [1, 3]],
+                "Valid Confusion Labels": ["Normal", "NotNormal"],
+                "Test Confusion Matrix": [[3, 0], [2, 3]],
+                "Test Confusion Labels": ["Normal", "NotNormal"],
+            },
+        ]
+    )
+
+    assert _has_cross_validated_heads(rows)
+    winners = _cross_validation_head_winners(rows, "Valid MCC")
+    assert winners["Head"].tolist() == ["winner fold 1", "winner fold 2"]
+
+    matrix, labels, used = _aggregate_confusion_matrices(
+        winners, "Test Confusion Matrix", "Test Confusion Labels"
+    )
+    assert labels == ["Normal", "NotNormal"]
+    assert used == 2
+    assert matrix.tolist() == [[5, 1], [3, 7]]
+
+    summary = _cross_validated_head_summary(winners)
+    assert summary.iloc[0]["Fold IDs"] == ["R1F1", "R1F2"]
+    assert summary.iloc[0]["Test MCC array"] == [0.6, 0.5]
 
 
 def test_best_display_classifier_heads_keeps_every_trained_head():
@@ -236,6 +361,91 @@ def test_normalized_embedding_head_rows_include_n_calibration():
 
     assert row["n_calibration"] == 4
     assert row["N_Calibration"] == 4
+
+
+def test_normalized_embedding_head_rows_preserve_cv_provenance():
+    from otitenet.app.pages.learned_embedding import (
+        _cross_validation_head_winners,
+        _normalize_head_entry,
+    )
+
+    normalized = []
+    for fold in (1, 2):
+        normalized.append(
+            _normalize_head_entry(
+                {
+                    "config": "baseline_ridge",
+                    "valid_mcc": 0.4 + fold / 10,
+                    "test_mcc": 0.3 + fold / 10,
+                    "n_aug": 0,
+                },
+                {
+                    "Model ID": fold,
+                    "Model Name": "resnet18",
+                    "Task": "task",
+                    "run_tag": f"EXPERIMENT_SIAMESE_R1_CV{fold}_P0p5_S42",
+                    "Dataset": f"data/example_r1_cv{fold}_train0p5_seed42",
+                },
+                model_args=Namespace(task="task", n_calibration=5),
+            )
+        )
+
+    assert normalized[0]["run_tag"].endswith("R1_CV1_P0p5_S42")
+    assert normalized[0]["Dataset"].endswith("r1_cv1_train0p5_seed42")
+    winners = _cross_validation_head_winners(pd.DataFrame(normalized), "Valid MCC")
+    identities = winners[["_cv_repeat", "_cv_fold"]].sort_values(
+        ["_cv_repeat", "_cv_fold"]
+    )
+    assert identities.values.tolist() == [[1, 1], [1, 2]]
+
+
+def test_original_cnn_mlp_head_fills_fold_without_recalculated_cache():
+    from otitenet.app.pages.learned_embedding import (
+        _cross_validated_head_summary,
+        _cross_validation_head_winners,
+        _normalize_head_entry,
+        _original_model_head_row,
+    )
+
+    originals = []
+    model_rows = []
+    for repeat in (1, 2):
+        model = {
+            "Model ID": repeat,
+            "Model Name": "resnet18",
+            "Task": "task",
+            "classif_loss": "ce",
+            "dist_fct": "none",
+            "run_tag": f"EXPERIMENT_CNN_MLP_R{repeat}_CV1_P0p0_S4{repeat}",
+            "valid_mcc": 0.5 + repeat / 10,
+            "test_mcc": 0.4 + repeat / 10,
+        }
+        model_rows.append(model)
+        originals.append(_original_model_head_row(model, Namespace(task="task")))
+
+    recalculated = _normalize_head_entry(
+        {
+            "config": "baseline_ridge",
+            "label": "Ridge Classifier",
+            "valid_mcc": 0.75,
+            "test_mcc": 0.65,
+            "n_aug": 0,
+        },
+        model_rows[0],
+        Namespace(task="task"),
+    )
+    winners = _cross_validation_head_winners(
+        pd.DataFrame([*originals, recalculated]), "Valid MCC"
+    ).sort_values(["_cv_repeat", "_cv_fold"])
+
+    assert originals[0]["Head"] == "Original head: MLP"
+    assert originals[0]["Head Origin"] == "Original model head"
+    assert winners["Head"].tolist() == ["Ridge Classifier", "Original head: MLP"]
+    assert winners["_cv_support"].tolist() == ["0%", "0%"]
+    summary = _cross_validated_head_summary(winners).iloc[0]
+    assert summary["Fold evaluations"] == 2
+    assert "Original head: MLP" in summary["Selected head names"]
+    assert any("Original model head" in value for value in summary["Head by fold"])
 
 
 def test_knn_head_progress_reports_each_head():

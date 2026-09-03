@@ -2706,7 +2706,7 @@ class TrainAE:
         total_batches = len(loader)
         # with tqdm(total=len(loader), position=0, leave=True) as pbar:
         for i, batch in enumerate(loader):
-            self._print_batch_progress(group, i, total_batches)
+            # self._print_batch_progress(group, i, total_batches)
             # if group in ['train']:
             if self.model.training:
                 optimizer_model.zero_grad()
@@ -2865,7 +2865,7 @@ class TrainAE:
         total_batches = len(loader)
         # with tqdm(total=len(loader), position=0, leave=True) as pbar:
         for i, batch in enumerate(loader):
-            self._print_batch_progress(group, i, total_batches)
+            # self._print_batch_progress(group, i, total_batches)
             # if group in ['train']:
             if self.model.training:
                 optimizer_model.zero_grad()
@@ -3324,7 +3324,7 @@ class TrainAE:
         total_batches = len(loader)
         # with tqdm(total=len(loader), position=0, leave=True) as pbar:
         for i, batch in enumerate(loader):
-            self._print_batch_progress(group, i, total_batches)
+            # self._print_batch_progress(group, i, total_batches)
             # if group in ['train']:
             data, names, labels, _, old_labels, domain, to_rec, not_to_rec, pos_batch_sample, neg_batch_sample = batch
             data = data.to(self.args.device).float()
@@ -3492,7 +3492,7 @@ class TrainAE:
             valid_cats = _safe_concat(lists['valid']['cats']) if lists['valid']['cats'] else None
             
             best_k, best_mcc = 1, -1
-            max_k = min(11, train_encs.shape[0] + 1)  # k from 1 to 10, or max available samples
+            max_k = min(20, train_encs.shape[0])  # inclusive k range 1..20
             
             # Try with class prototypes if available
             use_prototypes = self.args.prototypes_to_use in ['combined', 'class'] and self.class_prototypes.get('train')
@@ -3571,7 +3571,7 @@ class TrainAE:
         total_batches = len(loader)
         # with tqdm(total=len(loader), position=0, leave=True) as pbar:
         for i, batch in enumerate(loader):
-            self._print_batch_progress(group, i, total_batches)
+            # self._print_batch_progress(group, i, total_batches)
             # if group in ['train']:
             data, names, labels, _, old_labels, domain, to_rec, not_to_rec, pos_batch_sample, neg_batch_sample = batch
             data = data.to(self.args.device).float()
@@ -4481,7 +4481,7 @@ if __name__ == "__main__":
     parser.add_argument('--prototype_strategy', type=str, default='mean', choices=['mean', 'kmeans', 'gmm'], help='TRAINING: How to aggregate/learn prototypes during training (mean/kmeans/gmm). Determines shape of prototype set.')
     parser.add_argument('--prototype_components', type=int, default=1, help='Components/centroids per class for prototype aggregation (used with kmeans/gmm during training)')
     parser.add_argument('--prototype_kind', type=str, default='distance', choices=['distance', 'kde', 'distance_weighted'], help='VALIDATION: How to classify using learned prototypes at test time (distance/kde/distance_weighted)')
-    parser.add_argument('--siamese_inference', type=str, default='linearsvc', choices=['knn', 'mlp_head', 'linearsvc', 'logisticregression', 'prototype'], help='Siamese inference classifier over embeddings: knn, mlp_head, linearsvc, or logisticregression')
+    parser.add_argument('--siamese_inference', type=str, default='knn', choices=['knn', 'mlp_head', 'linearsvc', 'logisticregression', 'prototype'], help='Siamese inference classifier over embeddings: knn, mlp_head, linearsvc, or logisticregression')
     parser.add_argument('--kde_kernel', type=str, default='gaussian', choices=['gaussian', 'exponential', 'linear', 'tophat'], help='KDE kernel type')
     parser.add_argument('--kde_bandwidth', type=str, default='scott', help='KDE bandwidth: scott, silverman, or float value')
     parser.add_argument('--n_positives', type=int, default=None, help='Number of positive samples per anchor - if None, will optimize (only for triplet-based losses)')
@@ -4499,7 +4499,7 @@ if __name__ == "__main__":
     parser.add_argument('--new_size', type=int, default=64, help='New size for images')
     parser.add_argument('--normalize', type=str, default='yes', choices=['yes', 'no', 'per_image', 'imagenet', 'None'], help='Image normalization: yes/imagenet uses torchvision Normalize, per_image uses legacy per-image normalization, no disables normalization, None optimizes')
     parser.add_argument('--n_aug', type=int, default=1, help='Number of augmentations per image (1=original only)')
-    parser.add_argument('--auto_select_k', type=int, default=1, help='Automatically select best k (1-10) each epoch based on validation MCC')
+    parser.add_argument('--auto_select_k', type=int, default=1, help='Automatically select best k (1-20) each epoch based on validation MCC')
     parser.add_argument('--save_repro_artifacts', type=int, default=1, help='Save manifests + sanity samples for reproducibility')
     parser.add_argument('--run_tag', type=str, default='prod', help='Tag to identify run type in logs/MLOps (e.g., TEST_SMOKE)')
     parser.add_argument('--trial_index', type=int, default=0, help='Current trial index when launched by an external scheduler')
@@ -4843,7 +4843,15 @@ if __name__ == "__main__":
 
     db_dir = os.path.join(progress_root, "tmp", "db")
     os.makedirs(db_dir, exist_ok=True)
-    db_path = os.path.join(db_dir, f"{getattr(args, 'run_tag', 'RUN')}_{getattr(args, 'task', 'unknown')}_{getattr(args, 'exp_id', 'exp')}_optuna_{getattr(args, 'model_name', 'model')}.db")
+    db_identity = (
+        f"{getattr(args, 'run_tag', 'RUN')}|{getattr(args, 'task', 'unknown')}|"
+        f"{getattr(args, 'exp_id', 'exp')}|{getattr(args, 'model_name', 'model')}"
+    )
+    db_digest = hashlib.sha256(db_identity.encode("utf-8")).hexdigest()[:20]
+    db_path = os.path.join(
+        db_dir,
+        f"optuna_{getattr(args, 'model_name', 'model')}_{db_digest}.db",
+    )
     storage_name = f"sqlite:///{db_path}"
 
     if getattr(args, 'reset_opt_state', 0) and os.path.exists(db_path):

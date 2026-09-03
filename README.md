@@ -127,6 +127,24 @@ FLUSH PRIVILEGES;
 python scripts/utils/init_db.py
 ```
 
+#### Troubleshooting MySQL error 1045
+
+If Streamlit reports `Access denied for user 'y_user'@'localhost' (using password: YES)`, MySQL is running but the local account password or privileges do not match the app defaults. Repair the local account and initialize the schema:
+
+```bash
+sudo mysql <<'SQL'
+CREATE DATABASE IF NOT EXISTS results_db;
+CREATE USER IF NOT EXISTS 'y_user'@'localhost' IDENTIFIED BY 'password';
+ALTER USER 'y_user'@'localhost' IDENTIFIED BY 'password';
+GRANT ALL PRIVILEGES ON results_db.* TO 'y_user'@'localhost';
+FLUSH PRIVILEGES;
+SQL
+
+python scripts/utils/init_db.py
+```
+
+The app defaults are `y_user`, `password`, and `results_db`. To use different credentials, set `OTITENET_DB_USER`, `OTITENET_DB_PASSWORD`, and `OTITENET_DB_NAME` before starting Streamlit. CUDA/TensorRT warnings and the `torch.classes` file-watcher warning are separate from MySQL error 1045 and do not indicate a database failure.
+
 The offline desktop app does not require MySQL. It stores users and history locally under `~/.otitenet/offline/`.
 
 ### 3. Build the Dataset

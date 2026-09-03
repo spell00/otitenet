@@ -97,6 +97,12 @@ def label_scheme_for_task(task: object) -> str:
     text = str(task or DEFAULT_LABEL_TASK)
     if text.startswith("SMOKE_TEST_"):
         return "binary"
+    if (
+        text.startswith("four_classes")
+        or text.startswith("otite_four_class")
+        or text.startswith("otitis_four_class")
+    ):
+        return "four_class"
     return TASK_LABEL_SCHEMES.get(text, "binary")
 
 

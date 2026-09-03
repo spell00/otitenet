@@ -984,7 +984,7 @@ class CNNSupervisedCompare:
             losses.append(float(total_loss.item()))
             pred = logits.argmax(1)
             confmat = _update_confmat_gpu(confmat, y, pred, self.n_classes)
-            self._print_epoch_progress(epoch_idx, total_epochs, "train", step_idx, total_steps)
+            # self._print_epoch_progress(epoch_idx, total_epochs, "train", step_idx, total_steps)
 
         acc, mcc = _acc_mcc_from_confmat_gpu(confmat)
         return EpochStats(loss=float(np.mean(losses) if losses else 0.0), acc=acc, mcc=mcc)
@@ -1004,7 +1004,7 @@ class CNNSupervisedCompare:
         model.eval()
         if domain_head is not None:
             domain_head.eval()
-        all_true, all_pred, all_names, all_old_labels = [], [], [], []
+        all_true, all_pred, all_probs, all_names, all_old_labels = [], [], [], [], []
         confmat = None
         losses = []
         total_steps = len(loader)
@@ -1021,17 +1021,24 @@ class CNNSupervisedCompare:
                     )
                     loss = classif_loss + float(self.args.gamma) * domain_loss
                 pred = logits.argmax(1)
+                probs = torch.softmax(logits, dim=1)
 
                 losses.append(float(loss.item()))
                 all_true.append(y.detach().cpu().numpy())
                 all_pred.append(pred.detach().cpu().numpy())
+                all_probs.append(probs.detach().float().cpu().numpy())
                 confmat = _update_confmat_gpu(confmat, y, pred, self.n_classes)
                 all_names.extend(list(names))
                 all_old_labels.extend(list(old_labels))
-                self._print_epoch_progress(epoch_idx, total_epochs, phase, step_idx, total_steps)
+                # self._print_epoch_progress(epoch_idx, total_epochs, phase, step_idx, total_steps)
 
         y_true = np.concatenate(all_true) if all_true else np.array([])
         y_pred = np.concatenate(all_pred) if all_pred else np.array([])
+        y_probs = (
+            np.concatenate(all_probs)
+            if all_probs
+            else np.empty((0, self.n_classes), dtype=float)
+        )
         acc, mcc = _acc_mcc_from_confmat_gpu(confmat)
         pred_df = pd.DataFrame(
             {
@@ -1043,6 +1050,8 @@ class CNNSupervisedCompare:
                 "old_label": all_old_labels,
             }
         )
+        for class_idx, class_label in enumerate(self.unique_labels):
+            pred_df[f"probs_{class_label}"] = y_probs[:, class_idx]
         return EpochStats(loss=float(np.mean(losses) if losses else 0.0), acc=acc, mcc=mcc), pred_df
 
     def _build_model(self, variant):

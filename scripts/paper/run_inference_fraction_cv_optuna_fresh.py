@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Run fresh Siamese and CNN/MLP Optuna studies for every CV/fraction scenario."""
+"""Run fresh Siamese and CNN/MLP Optuna studies for repeated 60/20/20 holdouts.
+
+Each scenario is one independently generated train/validation/test holdout at one
+inference-support fraction. Each scenario receives its own Optuna study; therefore
+all --n-trials trials for repeat 1 are completed before repeat 2 starts.
+"""
 from __future__ import annotations
 
 import argparse
@@ -17,8 +22,6 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parents[2]
 PYTHON = ROOT / ".conda/bin/python"
 TASK = "four_classes_220726"
-EXPECTED_LABELS = ["0p5", "0p25", "0p1", "0p05", "0p02", "0"]
-EXPECTED_CALIBRATION = [122, 61, 26, 13, 5, 0]
 
 
 def quoted(command: list[str]) -> str:
@@ -40,31 +43,32 @@ def common(scenario: pd.Series, args: argparse.Namespace, tag: str) -> list[str]
         dataset_path = ROOT / dataset_path
     return [
         "--path", str(dataset_path),
-        "--task", TASK,
+        "--task", args.task,
         "--train_datasets", "from_infos_csv",
         "--valid_dataset", "from_infos_csv",
         "--test_dataset", "from_infos_csv",
         "--groupkfold", "1",
         "--n_calibration", str(int(scenario.inference_train)),
-        "--seed", str(args.seed),
+        "--seed", str(int(scenario.repeat_seed)),
         "--n_trials", str(args.n_trials),
         "--n_epochs", str(args.n_epochs),
         "--early_stop", str(args.early_stop),
         "--num_workers", str(args.num_workers),
         "--run_tag", tag,
-        "--reset_opt_state", "1",
+        "--reset_opt_state", str(int(args.reset_opt_state)),
     ]
 
 
 def siamese_command(scenario: pd.Series, args: argparse.Namespace) -> tuple[str, list[str]]:
     tag = (
-        f"INF_FRAC_CV_FRESH_SIAMESE_CV{int(scenario.cv_run)}_"
-        f"P{scenario.scenario_label}_S{args.seed}"
+        f"{args.experiment_name}_SIAMESE_R{int(scenario['repeat'])}_"
+        f"HOLDOUT_P{scenario.scenario_label}_"
+        f"S{int(scenario.repeat_seed)}"
     )
     command = [
         str(PYTHON), "-m", "otitenet.train.train_triplet_new",
         *common(scenario, args, tag),
-        "--exp_id", "inference_fraction_cv_fresh_siamese",
+        "--exp_id", f"{args.experiment_name}_siamese",
         "--calibration_preassigned_train", "1",
         "--kind", "siamese",
         "--model_name", "resnet18",
@@ -72,7 +76,8 @@ def siamese_command(scenario: pd.Series, args: argparse.Namespace) -> tuple[str,
         "--bs", str(args.siamese_batch_size),
         "--prototypes_to_use", "None",
         "--normalize", "None",
-        "--siamese_inference", "linearsvc",
+        "--siamese_inference", "knn",
+        "--auto_select_k", "1",
         "--log_dvclive", "1",
         "--dvclive_save_dvc_exp", "1",
         "--dvclive_monitor_system", "0",
@@ -89,13 +94,14 @@ def siamese_command(scenario: pd.Series, args: argparse.Namespace) -> tuple[str,
 
 def cnn_command(scenario: pd.Series, args: argparse.Namespace) -> tuple[str, list[str]]:
     tag = (
-        f"INF_FRAC_CV_FRESH_CNN_MLP_CV{int(scenario.cv_run)}_"
-        f"P{scenario.scenario_label}_S{args.seed}"
+        f"{args.experiment_name}_CNN_MLP_R{int(scenario['repeat'])}_"
+        f"HOLDOUT_P{scenario.scenario_label}_"
+        f"S{int(scenario.repeat_seed)}"
     )
     command = [
         str(PYTHON), "-m", "otitenet.train.train_cnn_mlp_compare",
         *common(scenario, args, tag),
-        "--exp_id", "inference_fraction_cv_fresh_cnn_mlp",
+        "--exp_id", f"{args.experiment_name}_cnn_mlp",
         "--new_size", "64",
         "--bs", str(args.cnn_batch_size),
         "--compare_all", "1",
@@ -107,33 +113,73 @@ def cnn_command(scenario: pd.Series, args: argparse.Namespace) -> tuple[str, lis
     return tag, command
 
 
-def validate_scenarios(scenarios: pd.DataFrame, n_splits: int) -> None:
+def validate_scenarios(scenarios: pd.DataFrame, n_splits: int, n_repeats: int) -> None:
     required = {
-        "cv_run", "valid_fold", "test_fold", "scenario_label",
-        "scenario_fraction", "inference_train", "dataset_path",
+        "repeat", "repeat_seed", "fold_in_repeat", "cv_run",
+        "valid_fold", "test_fold", "scenario_label",
+        "scenario_fraction", "target_inference_train", "inference_train", "dataset_path",
     }
     missing = required.difference(scenarios.columns)
     if missing:
         raise ValueError(f"Scenario manifest is missing columns: {sorted(missing)}")
-    if len(scenarios) != n_splits * len(EXPECTED_LABELS):
+    design = str(scenarios.get("split_design", pd.Series(["legacy_rotating_cv"])).iloc[0])
+    if design != "repeated_holdout":
         raise ValueError(
-            f"Expected {n_splits * len(EXPECTED_LABELS)} scenarios, got {len(scenarios)}"
+            "This runner now expects split_design=repeated_holdout: one independent "
+            "60/20/20 split per repeat. Regenerate the scenario manifest with the "
+            "updated prepare_inference_fraction_cv_scenarios.py."
         )
-    for fold in range(1, n_splits + 1):
-        subset = scenarios[scenarios["cv_run"].eq(fold)]
-        if subset["scenario_label"].astype(str).tolist() != EXPECTED_LABELS:
-            raise ValueError(f"Unexpected fraction order for CV run {fold}")
-        if subset["inference_train"].astype(int).tolist() != EXPECTED_CALIBRATION:
-            raise ValueError(f"Unexpected calibration counts for CV run {fold}")
-        expected_test = fold % n_splits + 1
-        if not subset["valid_fold"].eq(fold).all() or not subset["test_fold"].eq(expected_test).all():
-            raise ValueError(f"Invalid validation/test rotation for CV run {fold}")
-        for path in subset["dataset_path"]:
-            dataset_path = Path(str(path))
-            if not dataset_path.is_absolute():
-                dataset_path = ROOT / dataset_path
-            if not (dataset_path / "infos.csv").exists():
-                raise FileNotFoundError(dataset_path / "infos.csv")
+    repeated_holdout = True
+    folds_per_repeat = 1
+    first = scenarios[
+        scenarios["repeat"].eq(1) & scenarios["fold_in_repeat"].eq(1)
+    ]
+    labels = first["scenario_label"].astype(str).tolist()
+    if not labels or len(labels) != len(set(labels)):
+        raise ValueError("Scenario labels must be non-empty and unique within each CV run")
+    if len(scenarios) != n_repeats * folds_per_repeat * len(labels):
+        raise ValueError(
+            f"Expected {n_repeats * folds_per_repeat * len(labels)} scenarios, got {len(scenarios)}"
+        )
+    expected_targets = first["target_inference_train"].astype(int).tolist()
+    expected_repeat_seeds = {repeat: scenarios[scenarios["repeat"].eq(repeat)]["repeat_seed"].unique() for repeat in range(1, n_repeats + 1)}
+    if any(len(seeds) != 1 for seeds in expected_repeat_seeds.values()):
+        raise ValueError("Each repetition must use exactly one split/training seed")
+    if len({int(seeds[0]) for seeds in expected_repeat_seeds.values()}) != n_repeats:
+        raise ValueError("Repetition seeds must be unique")
+    for repeat in range(1, n_repeats + 1):
+        for fold in range(1, folds_per_repeat + 1):
+            subset = scenarios[
+                scenarios["repeat"].eq(repeat)
+                & scenarios["fold_in_repeat"].eq(fold)
+            ]
+            if subset["scenario_label"].astype(str).tolist() != labels:
+                raise ValueError(f"Unexpected fraction order for repeat {repeat}, fold {fold}")
+            if subset["target_inference_train"].astype(int).tolist() != expected_targets:
+                raise ValueError(f"Unexpected calibration targets for repeat {repeat}, fold {fold}")
+            if repeated_holdout:
+                valid_folds = subset["valid_fold"].astype(int).unique()
+                test_folds = subset["test_fold"].astype(int).unique()
+                if (
+                    len(valid_folds) != 1
+                    or len(test_folds) != 1
+                    or int(valid_folds[0]) == int(test_folds[0])
+                    or int(valid_folds[0]) not in range(1, n_splits + 1)
+                    or int(test_folds[0]) not in range(1, n_splits + 1)
+                ):
+                    raise ValueError(f"Invalid repeated-holdout split for repeat {repeat}")
+                if "split_manifest_sha256" in subset and subset["split_manifest_sha256"].nunique() != 1:
+                    raise ValueError(f"Split changed across support levels for repeat {repeat}")
+            else:
+                expected_test = fold % n_splits + 1
+                if not subset["valid_fold"].eq(fold).all() or not subset["test_fold"].eq(expected_test).all():
+                    raise ValueError(f"Invalid validation/test rotation for repeat {repeat}, fold {fold}")
+            for path in subset["dataset_path"]:
+                dataset_path = Path(str(path))
+                if not dataset_path.is_absolute():
+                    dataset_path = ROOT / dataset_path
+                if not (dataset_path / "infos.csv").exists():
+                    raise FileNotFoundError(dataset_path / "infos.csv")
 
 
 def run_one(
@@ -146,11 +192,16 @@ def run_one(
     env: dict[str, str],
     dry_run: bool,
 ) -> int:
-    key = f"{phase}_cv{int(scenario.cv_run)}_{scenario.scenario_label}"
+    key = (
+        f"{phase}_r{int(scenario['repeat'])}_holdout_{scenario.scenario_label}"
+    )
     log = output / "logs" / f"{key}.log"
     base = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "phase": phase,
+        "repeat": int(scenario["repeat"]),
+        "repeat_seed": int(scenario.repeat_seed),
+        "fold_in_repeat": int(scenario.fold_in_repeat),
         "cv_run": int(scenario.cv_run),
         "valid_fold": int(scenario.valid_fold),
         "test_fold": int(scenario.test_fold),
@@ -193,6 +244,38 @@ def run_one(
     return return_code
 
 
+def collect_task_results(
+    args: argparse.Namespace,
+    destination: Path,
+    *,
+    bootstrap: int,
+    skip_plots: bool,
+) -> bool:
+    """Refresh task-level repeat aggregates without interrupting training."""
+    command = [
+        str(PYTHON),
+        str(ROOT / "scripts/paper/collect_repeated_cv_results.py"),
+        "--task", str(args.task),
+        "--output", str(destination),
+        "--bootstrap", str(int(bootstrap)),
+        "--bootstrap-seed", str(int(args.seed)),
+    ]
+    coverage = Path(str(args.scenario_manifest).replace("_scenarios.csv", "_coverage.csv"))
+    if coverage.exists():
+        command.extend(["--split-coverage", str(coverage)])
+    if skip_plots:
+        command.append("--skip-plots")
+    print(f"\n=== Refresh repeated-holdout summary ===\n$ {quoted(command)}", flush=True)
+    completed = subprocess.run(command, cwd=ROOT, check=False)
+    if completed.returncode:
+        print(
+            f"Summary refresh deferred (collector exit {completed.returncode}); training continues.",
+            flush=True,
+        )
+        return False
+    return True
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scenario-manifest", type=Path, required=True)
@@ -201,19 +284,48 @@ def main() -> int:
         type=Path,
         default=ROOT / "paper_outputs/inference_fraction_cv_fresh_optuna",
     )
-    parser.add_argument("--n-splits", type=int, default=5)
-    parser.add_argument("--n-trials", type=int, default=40)
+    parser.add_argument(
+        "--n-splits", type=int, default=5,
+        help="Must be 5: used by the preparer to define 60/20/20 patient-grouped holdouts.",
+    )
+    parser.add_argument(
+        "--n-repeats", type=int, default=5,
+        help="Number of independent 60/20/20 holdouts (not folds-times-repeats).",
+    )
+    parser.add_argument("--n-trials", type=int, default=20)
     parser.add_argument("--n-epochs", type=int, default=1000)
     parser.add_argument("--early-stop", type=int, default=20)
     parser.add_argument("--num-workers", type=int, default=8)
     parser.add_argument("--siamese-batch-size", type=int, default=64)
     parser.add_argument("--cnn-batch-size", type=int, default=128)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--task", default=TASK)
+    parser.add_argument(
+        "--experiment-name",
+        default=datetime.now(timezone.utc).strftime("PATIENT_CV_%Y%m%d"),
+        help="Stable name reused when extending the same Optuna studies later.",
+    )
+    parser.add_argument(
+        "--reset-opt-state",
+        type=int,
+        choices=(0, 1),
+        default=0,
+        help="Use 1 only for the first launch; use 0 with a larger --n-trials to resume.",
+    )
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--no-auto-collect", action="store_true")
+    parser.add_argument(
+        "--collect-bootstrap",
+        type=int,
+        default=2000,
+        help="Patient-cluster bootstrap replicates for the final aggregate.",
+    )
     args = parser.parse_args()
+    if args.n_splits != 5:
+        raise ValueError("Use --n-splits 5 for the exact 60/20/20 repeated-holdout design.")
 
     scenarios = pd.read_csv(args.scenario_manifest, dtype={"scenario_label": str})
-    validate_scenarios(scenarios, args.n_splits)
+    validate_scenarios(scenarios, args.n_splits, args.n_repeats)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     output = args.output_root / f"run_{stamp}"
     (output / "logs").mkdir(parents=True, exist_ok=False)
@@ -223,13 +335,26 @@ def main() -> int:
         json.dumps(
             {
                 "created_utc": stamp,
-                "task": TASK,
+                "task": args.task,
+                "experiment_name": args.experiment_name,
                 "trial_source": "fresh Optuna; no previous-best parameters",
-                "split_design": "historical always train; rotating inference validation/test folds",
+                "split_design": str(
+                    scenarios.get("split_design", pd.Series([
+                        "historical always train; repeated patient-grouped rotating inference validation/test folds"
+                    ])).iloc[0]
+                ),
                 "phase_order": ["siamese", "cnn_mlp"],
                 "n_splits": args.n_splits,
-                "fractions": EXPECTED_LABELS,
-                "n_calibration": EXPECTED_CALIBRATION,
+                "n_repeats": args.n_repeats,
+                "fractions": scenarios.loc[
+                    scenarios["repeat"].eq(1) & scenarios["fold_in_repeat"].eq(1), "scenario_label"
+                ].astype(str).tolist(),
+                "target_n_calibration": scenarios.loc[
+                    scenarios["repeat"].eq(1) & scenarios["fold_in_repeat"].eq(1), "target_inference_train"
+                ].astype(int).tolist(),
+                "actual_n_calibration": sorted(
+                    scenarios["inference_train"].astype(int).unique().tolist(), reverse=True
+                ),
                 "scenarios_per_phase": len(scenarios),
                 "n_trials_per_scenario": args.n_trials,
                 "total_optuna_trials": total_trials,
@@ -252,7 +377,7 @@ def main() -> int:
     )
     print(f"Experiment root: {output}", flush=True)
     print(f"Total fresh Optuna trials: {total_trials}", flush=True)
-    for phase, builder in (("siamese", siamese_command), ("cnn_mlp", cnn_command)):
+    for phase, builder in (("cnn_mlp", cnn_command), ("siamese", siamese_command)):
         print(f"\n=== Phase: {phase} ===", flush=True)
         for _, scenario in scenarios.iterrows():
             tag, command = builder(scenario, args)
@@ -261,6 +386,20 @@ def main() -> int:
             )
             if return_code:
                 return return_code
+            if not args.dry_run and not args.no_auto_collect:
+                collect_task_results(
+                    args,
+                    args.output_root / "partial_audit",
+                    bootstrap=0,
+                    skip_plots=True,
+                )
+    if not args.dry_run and not args.no_auto_collect:
+        collect_task_results(
+            args,
+            args.output_root / "final_results",
+            bootstrap=args.collect_bootstrap,
+            skip_plots=False,
+        )
     print("All fresh CV fraction studies completed.", flush=True)
     return 0
 

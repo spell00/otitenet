@@ -338,6 +338,7 @@ def extract_params_from_log_path(log_path: str):
     params = {}
     if not log_path:
         return params
+    log_path = _non_missing_text(log_path)
     parts = log_path.strip("/").split("/")
     try:
         base_idx = parts.index("best_models")
@@ -495,6 +496,9 @@ def attach_task_column(models_df: pd.DataFrame, default=None) -> pd.DataFrame:
 
 
 INFERENCE_TRAIN_SAMPLES_COLUMN = "Inference Train Samples"
+SUPPORT_COLUMN = "Support"
+REPEAT_COLUMN = "Repeat"
+FOLD_COLUMN = "Fold"
 
 
 def _clean_dataset_path_value(value) -> str:
@@ -588,6 +592,91 @@ def inference_train_sample_count_from_row(row) :
     return pd.NA
 
 
+def _model_row_provenance_text(row) -> str:
+    getter = row.get if hasattr(row, "get") else lambda _key, _default=None: _default
+    values = []
+    for key in (
+        "Dataset", "Artifact Dataset", "Combo Dataset", "Path", "path",
+        "exp ID", "exp_id", "run_tag", "Log Path", "Artifact Log Path",
+        "Best Model Dir", "Source Run Path",
+    ):
+        value = _clean_dataset_path_value(getter(key))
+        if value:
+            values.append(value)
+    return " ".join(values)
+
+
+def support_fraction_from_model_row(row):
+    """Return the new-data support proportion encoded by a scenario artifact."""
+    text = _model_row_provenance_text(row)
+    match = re.search(r"(?:^|[_/])train(?P<fraction>0(?:p\d+)?)(?:_seed|[_/]|$)", text, re.I)
+    if not match:
+        match = re.search(r"(?:^|_)P(?P<fraction>0(?:p\d+)?)(?:_S\d+|_|$)", text, re.I)
+    if not match:
+        return pd.NA
+    token = match.group("fraction").lower()
+    try:
+        return float(token.replace("p", "."))
+    except ValueError:
+        return pd.NA
+
+
+def support_label_from_model_row(row) -> str:
+    """Format a scenario's support fraction as a human-readable percentage."""
+    fraction = support_fraction_from_model_row(row)
+    try:
+        if pd.isna(fraction):
+            return ""
+    except Exception:
+        return ""
+    percent = float(fraction) * 100.0
+    return f"{percent:g}%"
+
+
+def repeat_from_model_row(row):
+    """Return the repeated-holdout/CV repetition encoded by an artifact."""
+    getter = row.get if hasattr(row, "get") else lambda _key, _default=None: _default
+    existing = getter(REPEAT_COLUMN)
+    try:
+        if existing is not None and not pd.isna(existing):
+            return int(float(existing))
+    except Exception:
+        pass
+    text = _model_row_provenance_text(row)
+    match = re.search(r"(?:^|_)R(?P<repeat>\d+)_CV\d+", text, re.I)
+    if not match:
+        match = re.search(r"(?:^|[_/])r(?P<repeat>\d+)_(?:holdout|cv)\d+", text, re.I)
+    return int(match.group("repeat")) if match else pd.NA
+
+
+def fold_from_model_row(row):
+    """Return the CV/holdout fold encoded by an artifact."""
+    getter = row.get if hasattr(row, "get") else lambda _key, _default=None: _default
+    for key in (FOLD_COLUMN, "fold_in_repeat", "cv_fold", "CV Fold"):
+        existing = getter(key)
+        try:
+            if existing is not None and not pd.isna(existing):
+                return int(float(existing))
+        except Exception:
+            continue
+    text = _model_row_provenance_text(row)
+    match = re.search(r"(?:^|_)R\d+_CV(?P<fold>\d+)", text, re.I)
+    if not match:
+        match = re.search(r"(?:^|[_/])r\d+_(?:holdout|cv)(?P<fold>\d+)", text, re.I)
+    return int(match.group("fold")) if match else pd.NA
+
+
+def attach_support_columns(df: pd.DataFrame) -> pd.DataFrame:
+    """Expose task-level support and repeat provenance for model tables."""
+    if df is None or df.empty:
+        return df
+    out = df.copy()
+    out[SUPPORT_COLUMN] = out.apply(support_label_from_model_row, axis=1)
+    out[REPEAT_COLUMN] = out.apply(repeat_from_model_row, axis=1)
+    out[FOLD_COLUMN] = out.apply(fold_from_model_row, axis=1)
+    return out
+
+
 def attach_inference_train_sample_count(df: pd.DataFrame) -> pd.DataFrame:
     """Add inference training counts and correct fraction-experiment calibration metadata.
 
@@ -599,6 +688,7 @@ def attach_inference_train_sample_count(df: pd.DataFrame) -> pd.DataFrame:
         return df
     out = df.copy()
     out[INFERENCE_TRAIN_SAMPLES_COLUMN] = out.apply(inference_train_sample_count_from_row, axis=1)
+    out = attach_support_columns(out)
 
     def _is_fraction_experiment(row) -> bool:
         values = [
@@ -714,7 +804,7 @@ def _get_done_manifest_config_keys(task: str):
         return cache[task_name]
 
     manifest_path = _resolve_manifest_path(task_name)
-    if not os.path.exists(manifest_path):
+    if not manifest_path or not os.path.exists(manifest_path):
         cache[task_name] = None
         return None
 
@@ -2286,7 +2376,7 @@ def best_cached_head_metrics_for_model_row(row_dict: dict, base_args=None) -> di
         return None
 
     config = best.get("config") or best.get("Config")
-    return {
+    metrics = {
         "Config": config,
         "Head Config": config,
         "Head": best.get("label") or best.get("Head") or format_classifier_config(config),
@@ -2302,6 +2392,11 @@ def best_cached_head_metrics_for_model_row(row_dict: dict, base_args=None) -> di
         "Test AUC": best.get("test_auc", best.get("Test AUC")),
         "All AUC": best.get("all_auc", best.get("All AUC")),
     }
+    # Keep per-class metrics and confusion matrices with the winning head so
+    # downstream summaries can report sensitivity/specificity for that exact
+    # MCC-selected classifier.
+    metrics.update(_classification_head_extra_metrics(best))
+    return metrics
 
 
 def parse_classifier_config(best_config) -> dict:
@@ -2460,7 +2555,12 @@ def _load_pickle_cache_file_cached(cache_path: str, mtime_ns: int, size: int):
 
 
 def _load_pickle_cache_file(cache_path: str):
-    stat = os.stat(cache_path)
+    if not cache_path:
+        return None
+    try:
+        stat = os.stat(cache_path)
+    except (OSError, TypeError, ValueError):
+        return None
     return _load_pickle_cache_file_cached(cache_path, stat.st_mtime_ns, stat.st_size)
 
 
@@ -2470,15 +2570,23 @@ def load_optimization_cache_dict(_args) -> dict:
     merged_cache = {}
     cache_dirs = []
     for cache_idx, cache_path in enumerate(_optimization_cache_file_paths(_args)):
-        cache_dir = os.path.dirname(cache_path)
+        if not cache_path:
+            continue
+        try:
+            cache_dir = os.path.dirname(cache_path)
+        except (TypeError, ValueError):
+            continue
         if cache_dir not in cache_dirs:
             cache_dirs.append(cache_dir)
         if not os.path.exists(cache_path):
             continue
         try:
+            loaded_cache = _load_pickle_cache_file(cache_path)
+            if not isinstance(loaded_cache, dict):
+                continue
             merged_cache = _merge_optimization_cache_entries(
                 merged_cache,
-                _load_pickle_cache_file(cache_path),
+                loaded_cache,
                 _args=_args,
                 replace_existing=(cache_idx == 0),
                 allow_no_split_fallback=(cache_idx > 0),

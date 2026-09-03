@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 ROOT=/home/simon/otitenet
-BASE="$ROOT/data/otite_ds_64/USA_Turquie_Chili_GMFUNL_inference_20260803"
+BASE="$ROOT/data/otite_ds_64/USA_Turquie_Chili_GMFUNL_inference"
 OUT_BASE="$ROOT/data/otite_ds_64"
 PREFIX=USA_Turquie_Chili_GMFUNL_inference_fraction_cv5
 MANIFEST="$OUT_BASE/${PREFIX}_seed42_scenarios.csv"
@@ -38,7 +38,7 @@ echo "[$(date -Is)] Validating all commands before launching"
   --n-trials 20 \
   --num-workers 8 \
   --siamese-batch-size 64 \
-  --cnn-batch-size 128 \
+  --cnn-batch-size 64 \
   --dry-run
 
 echo "[$(date -Is)] Starting 30 Siamese then 30 CNN/MLP fresh Optuna studies"
@@ -48,4 +48,4 @@ exec "$ROOT/.conda/bin/python" scripts/paper/run_inference_fraction_cv_optuna_fr
   --n-trials 20 \
   --num-workers 8 \
   --siamese-batch-size 64 \
-  --cnn-batch-size 128
+  --cnn-batch-size 64
