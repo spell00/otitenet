@@ -249,7 +249,23 @@ def predict_label(
     Returns:
         Predicted label
     """
-    config = best_config if best_config else str(_args.n_neighbors)
+    from otitenet.app.utils import parse_classifier_config, apply_embedding_view
+
+    full_config = best_config if best_config else str(_args.n_neighbors)
+    head_meta = parse_classifier_config(full_config)
+    config = head_meta.get("base_config", str(full_config))
+    embedding_view = head_meta.get("embedding_view", "raw")
+    embedding_np = apply_embedding_view(
+        embedding_tensor.detach().cpu().numpy(), embedding_view
+    )
+    embedding_tensor = torch.as_tensor(embedding_np, dtype=embedding_tensor.dtype)
+    if train_embeddings is not None:
+        train_embeddings = apply_embedding_view(train_embeddings, embedding_view)
+    if embedding_view == "l2" and class_prototypes:
+        class_prototypes = {
+            label: apply_embedding_view(np.asarray(proto), "l2")
+            for label, proto in class_prototypes.items()
+        }
     
     # 1. Prototype methods
     if config.startswith('protot_'):

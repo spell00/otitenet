@@ -207,6 +207,14 @@ class SoftmaxContrastiveLoss(torch.nn.Module):
         Returns:
         - loss: Computed Softmax Contrastive Loss
         """
+        if anchor.ndim != 2 or positive.shape != anchor.shape:
+            raise ValueError("anchor/positive must have identical [B,D] shapes")
+        if negatives.ndim == 2:
+            negatives = negatives.unsqueeze(1)
+        if negatives.ndim != 3 or negatives.shape[0] != anchor.shape[0] or negatives.shape[2] != anchor.shape[1]:
+            raise ValueError("negatives must have shape [B,D] or [B,K,D]")
+        if self.temperature <= 0:
+            raise ValueError("temperature must be positive")
         if self.distance_metric == 'cosine':
             # Cosine similarity (higher is better)
             anchor = F.normalize(anchor, p=2, dim=-1)

@@ -16,7 +16,7 @@ import pandas as pd
 import streamlit as st
 from PIL import Image
 
-from otitenet.app.analysis import run_analysis_on_file
+from otitenet.app.services.repeat_recommendations import run_repeat_upload as run_analysis_on_file
 from otitenet.app.display_metrics import _arrow_safe_dataframe, _best_head_config_for_args_global
 from otitenet.app.image_processing import infer_base_resize_size, preprocessing_trace
 from otitenet.app.services.inference_results_service import args_from_inference_row
@@ -1002,6 +1002,15 @@ def render(ctx):
         use_production_model=bool(use_production_model),
     )
     _render_preprocessing_trace(uploaded_images, analysis_args)
+    from otitenet.app.services.repeat_recommendations import repeat_members
+    selected_members = repeat_members(analysis_args)
+    if not selected_members.empty:
+        st.info(f"Repeat-validated selection: all {len(selected_members)} checkpoints will run. Mean probabilities is the default.")
+        analysis_args.repeat_aggregation = st.selectbox(
+            "Repeat probability aggregation", ["mean_probability", "highest_confidence"],
+            key="upload_repeat_aggregation")
+        st.dataframe(selected_members[["Repeat", "Log Path"]], hide_index=True)
+
 
     topn_models_df = pd.DataFrame()
     if use_topn_ensemble:

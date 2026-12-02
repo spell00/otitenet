@@ -164,3 +164,34 @@ data/mobile_deployments/current/*
 !data/mobile_deployments/current/reference_embeddings.npy
 !data/mobile_deployments/current/reference_labels.npy
 !data/mobile_deployments/current/transforms.json
+
+# Publication reproducibility: generated artifacts and local environments
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.npy
+*.npz
+hf_cache/
+.cache/
+paper_outputs/
+**/results/
+*.log
+env/
+.conda/
+envpkgs/
+.nextflow/
+.nextflow*
+!.nextflow.config
+work/
+# Preserve the existing offline mobile deployment payload.
+!data/mobile_deployments/current/reference_embeddings.npy
+!data/mobile_deployments/current/reference_labels.npy
+
+# Restricted vision workspace inputs and generated predictions
+/dinov2_cv10/0p*/
+/dinov2_cv10/image_index.csv
+/dinov2_cv10/images/
+/dinov2_cv10/**/*.csv
+/dinov2_cv10/sota2026/dinov3/
+/dinov2_cv10/**/weights/

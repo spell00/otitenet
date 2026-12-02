@@ -296,21 +296,43 @@ def compute_and_save_grad_cam_offline(
                 "ONNX models do not support gradient computation - Grad-CAM not available",
             )
 
-        # For PyTorch models, check if we can access the feature extractor
-        if not hasattr(model, "model"):
-            return (
-                False,
-                [],
-                "Model does not expose .model attribute - Grad-CAM structure not compatible",
-            )
+        # Offline prototype/KNN heads wrap the real differentiable PyTorch encoder.
+        embedding_model = getattr(model, "embedding_model", None)
+        encoder = getattr(embedding_model, "model", None) if embedding_model is not None else model
+        if not isinstance(encoder, torch.nn.Module) or not hasattr(encoder, "model"):
+            return False, [], "Offline model does not expose a differentiable PyTorch feature extractor"
 
-        # Load prototypes if available
-        from otitenet.offline.predictor import _load_prototypes
-
-        try:
+        if hasattr(model, "reference_embeddings") and hasattr(model, "reference_labels"):
+            # The KNN vote is discontinuous. Visualize gradient of similarity to
+            # the closest stored reference in each class, not a derivative of KNN voting.
+            references = np.asarray(model.reference_embeddings, dtype=np.float32)
+            labels_array = np.asarray(model.reference_labels)
+            if references.ndim != 2 or len(references) != len(labels_array):
+                raise ValueError("Malformed KNN reference arrays")
+            from otitenet.offline.predictor import preprocess_image_tensor
+            query_tensor = preprocess_image_tensor(image, deployment, device=device)
+            with torch.no_grad():
+                query_out = encoder(query_tensor)
+                query = (query_out[0] if isinstance(query_out, tuple) else query_out)
+                query = query.flatten(start_dim=1).cpu().numpy()[0]
+            distance = str(deployment.manifest.get("distance") or "euclidean").lower()
+            if distance == "cosine":
+                q = query / (np.linalg.norm(query) + 1e-8)
+                r = references / (np.linalg.norm(references, axis=1, keepdims=True) + 1e-8)
+                dis = 1.0 - r @ q
+            else:
+                dis = np.linalg.norm(references - query[None, :], axis=1)
+            prototypes = {}
+            for i, label in enumerate(deployment.labels):
+                mask = (labels_array.astype(str) == label) | (labels_array.astype(str) == str(i))
+                if not np.any(mask):
+                    raise ValueError(f"KNN references missing class {label}")
+                indexes = np.flatnonzero(mask)
+                nearest = indexes[int(np.argmin(dis[indexes]))]
+                prototypes[label] = references[nearest]
+        else:
+            from otitenet.offline.predictor import _load_prototypes
             prototypes = _load_prototypes(deployment)
-        except Exception as e:
-            return False, [], f"Failed to load prototypes: {e}"
 
         # Preprocess image
         from otitenet.offline.predictor import preprocess_image_tensor
@@ -319,7 +341,7 @@ def compute_and_save_grad_cam_offline(
 
         # Compute Grad-CAM
         saved_paths = compute_and_save_grad_cam_online(
-            model=model,
+            model=encoder,
             image_tensor=image_tensor,
             class_prototypes=prototypes,
             output_dir=output_dir,

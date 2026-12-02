@@ -31,10 +31,10 @@ def image_preprocessing_manifest(
 ) -> dict[str, Any]:
     mode = normalize_mode(normalize)
     normalize_value = "yes" if mode != "no" else "no"
-    base_resize_size = int(base_resize_size or 64)
+    base_resize_size = int(base_resize_size) if base_resize_size is not None else 64
     manifest: dict[str, Any] = {
         "resize": [int(input_size[0]), int(input_size[1])],
-        "resize_mode": f"app_{base_resize_size}_then_size",
+        "resize_mode": f"app_{base_resize_size}_then_size" if base_resize_size > 0 else "direct",
         "base_resize": [base_resize_size, base_resize_size],
         "base_resize_size": base_resize_size,
         "color_mode": "RGB",

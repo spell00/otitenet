@@ -433,6 +433,63 @@ def _append_trial_runtime_event(args, trial_idx, total_trials, event, status, sc
         f.write(','.join(row) + '\n')
 
 
+def _append_repeat_progress_event(args, trial_idx, total_trials, event, status,
+                                  repeat_index=None, repeat_seed=None,
+                                  repeat_score=None, repeat_scores=None,
+                                  params=None, run_dir=None):
+    """Persist repeat-level progress before the whole Optuna trial ends."""
+    progress_root = os.path.join('logs', 'progresses', str(getattr(args, 'task', 'unknown')))
+    csv_dir = os.path.join(progress_root, "csv")
+    _ensure_dir(csv_dir)
+    progress_path = os.path.join(
+        csv_dir,
+        f"{getattr(args, 'run_tag', 'RUN')}_{getattr(args, 'task', 'unknown')}_repeat_progress.csv"
+    )
+    header = (
+        'timestamp,exp_id,run_tag,task,trial_index,total_trials,event,status,'
+        'repeat_index,repeat_seed,repeat_score,completed_mean,completed_scores,'
+        'hparams,run_dir\n'
+    )
+    if not os.path.exists(progress_path):
+        with open(progress_path, 'w') as f:
+            f.write(header)
+    scores = list(repeat_scores or [])
+    mean = float(np.mean(scores)) if scores else ''
+    row = [
+        datetime.now().isoformat(timespec='seconds'),
+        getattr(args, 'exp_id', ''),
+        getattr(args, 'run_tag', ''),
+        getattr(args, 'task', ''),
+        int(trial_idx),
+        int(total_trials),
+        event,
+        status,
+        '' if repeat_index is None else int(repeat_index),
+        '' if repeat_seed is None else int(repeat_seed),
+        '' if repeat_score is None else float(repeat_score),
+        mean,
+        json.dumps(scores),
+        json.dumps(params or {}, sort_keys=True, default=str),
+        run_dir or '',
+    ]
+    with open(progress_path, 'a') as f:
+        f.write(','.join(_csv_escape(x) for x in row) + '\n')
+    if event == 'repeat_completed':
+        repeat_total = int(getattr(args, 'n_repeats', len(scores) or 1))
+        print(
+            f"[RepeatProgress] Trial {int(trial_idx)}/{int(total_trials)} | "
+            f"repeat {int(repeat_index)}/{repeat_total} | seed={int(repeat_seed)} | "
+            f"score={float(repeat_score):.4f} | cumulative_mean={float(mean):.4f}",
+            flush=True,
+        )
+    elif event == 'trial_aggregate':
+        print(
+            f"[RepeatAggregate] Trial {int(trial_idx)}/{int(total_trials)} | "
+            f"repeats={len(scores)} | mean={float(mean):.4f} | scores={scores}",
+            flush=True,
+        )
+
+
 def _update_confmat_gpu(confmat, y_true, y_pred, n_classes):
     """Accumulate confusion-matrix counts directly on the active device."""
     if confmat is None:
@@ -651,6 +708,16 @@ def _domain_loss_kind(dloss_name):
     raise ValueError(f"Unsupported domain loss: {dloss_name!r}")
 
 
+def _suggest_or_fixed_categorical(trial, name, current, choices, optimize=True):
+    """Use an Optuna categorical parameter or keep an explicitly fixed value."""
+    choices = list(choices)
+    if bool(int(optimize)):
+        return trial.suggest_categorical(name, choices)
+    if current not in choices:
+        raise ValueError(f"Fixed {name}={current!r} is not one of {choices!r}")
+    return current
+
+
 def _build_inverse_triplet_loss(distance_name, margin):
     distance_name = str(distance_name).strip().lower()
     if distance_name == "cosine":
@@ -695,6 +762,9 @@ class EpochStats:
     loss: float
     acc: float
     mcc: float
+
+
+from otitenet.utils.experiment_contract import fgsm_step, write_provenance, FixedHyperparameters
 
 
 class CNNSupervisedCompare:
@@ -850,6 +920,7 @@ class CNNSupervisedCompare:
         )
 
     def _write_run_metadata(self, finished, status, error_message=None):
+        write_provenance(self.run_root, self.args)
         metadata_path = os.path.join(self.run_root, "run_metadata.json")
         payload = {
             "created_at": datetime.now().isoformat(timespec="seconds"),
@@ -959,7 +1030,7 @@ class CNNSupervisedCompare:
                 total_loss.backward(retain_graph=int(self.args.fgsm) == 1)
 
             if int(self.args.fgsm) == 1 and x.grad is not None:
-                adv_x = torch.clamp(x + float(self.args.epsilon) * x.grad.sign(), -1.0, 1.0).detach()
+                adv_x = fgsm_step(x, x.grad, float(self.args.epsilon), self.args.normalize)
                 with self._autocast_context():
                     adv_logits, adv_feats = model(adv_x)
                     adv_classif = classif_criterion(adv_logits, y)
@@ -1424,10 +1495,13 @@ def parse_args():
 
     parser.add_argument("--device", type=str, default="cuda:0")
     parser.add_argument("--new_size", type=int, default=64)
+    parser.add_argument('--evaluation_protocol', default='patient_inductive_v2', choices=['patient_inductive_v2'])
+    parser.add_argument('--base_resize_size', type=int, default=0)
+    parser.add_argument('--fixed_hparams', default='', help='JSON file for matched configuration ablations')
     parser.add_argument("--normalize", type=str, default="yes", choices=["yes", "no", "per_image", "imagenet"])
     parser.add_argument("--bs", type=int, default=32)
     parser.add_argument("--num_workers", type=int, default=0, help="DataLoader workers (-1 uses all CPU cores)")
-    parser.add_argument("--n_epochs", type=int, default=80)
+    parser.add_argument("--n_epochs", type=int, default=5, help="Training epochs per Optuna trial")
     parser.add_argument("--n_trials", type=int, default=40, help="Number of Optuna trials for hyperparameter optimization")
     parser.add_argument("--optuna_pruner", type=str, default="median", choices=["median", "none"],
                         help="Optuna pruner strategy: median (default) or none (disable pruning)")
@@ -1454,6 +1528,10 @@ def parse_args():
     parser.add_argument("--dist_fct", type=str, default="euclidean", choices=["euclidean", "cosine"])
     parser.add_argument("--dmargin", type=float, default=1.0)
     parser.add_argument("--fgsm", type=int, default=0)
+    parser.add_argument(
+        "--optimize_fgsm", type=int, choices=[0, 1], default=1,
+        help="Set 0 to keep --fgsm fixed instead of tuning it with Optuna",
+    )
     parser.add_argument("--epsilon", type=float, default=0.01)
     parser.add_argument("--verbose", type=int, default=1)
     parser.add_argument("--log_mlflow", type=int, default=0)
@@ -1461,7 +1539,14 @@ def parse_args():
     parser.add_argument("--model_name", type=str, default="resnet18", choices=["resnet18", "resnet50", "vgg16", "densenet121", "efficientnet_b0", "vit"])
     parser.add_argument("--variant", type=str, default="cnn_transfer", choices=["cnn_transfer", "cnn_scratch", "mlp"])
     parser.add_argument("--compare_all", type=int, default=1, help="Train cnn_transfer + cnn_scratch + mlp in one run")
+    parser.add_argument(
+        "--optimize_dloss", type=int, choices=[0, 1], default=1,
+        help="Set 0 to keep --dloss fixed instead of tuning it with Optuna",
+    )
     parser.add_argument("--reset_opt_state", type=int, default=0, help="Reset Optuna study state and start from scratch")
+    parser.add_argument("--repeat_manifest", type=str, default=None, help="CSV containing repeated holdout rows for one fraction")
+    parser.add_argument("--repeat_label", type=str, default=None, help="scenario_label to evaluate from --repeat_manifest")
+    parser.add_argument("--n_repeats", type=int, default=5, help="Number of repeated holdouts evaluated by one Optuna trial")
     parser.add_argument("--amp", type=int, default=1, help="Enable CUDA automatic mixed precision (0/1)")
     parser.add_argument("--amp_dtype", type=str, default="bf16", choices=["bf16", "fp16"], help="AMP dtype to use on CUDA")
 
@@ -1475,7 +1560,7 @@ if __name__ == "__main__":
     print(f"Starting non-siamese comparison at {datetime.now().isoformat()}")
 
     n_trials = int(getattr(args, "n_trials", 1) or 1)
-    if n_trials <= 1 or optuna is None:
+    if (n_trials <= 1 and not args.repeat_manifest and not args.fixed_hparams) or optuna is None:
         if n_trials > 1 and optuna is None:
             print("[Optuna] optuna is not installed, falling back to a single run.")
         trainer = CNNSupervisedCompare(args)
@@ -1524,7 +1609,12 @@ if __name__ == "__main__":
         trials_to_run = max(0, n_trials - already_done)
         trial_counter = {'counter': already_done}
 
+        if bool(args.compare_all):
+            raise ValueError('Optuna comparisons require --compare_all 0 and one explicit --variant per study')
+
         def objective(trial):
+            if args.fixed_hparams:
+                trial = FixedHyperparameters(trial, args.fixed_hparams)
             trial_counter['counter'] += 1
             trial_idx = trial_counter['counter']
 
@@ -1541,10 +1631,22 @@ if __name__ == "__main__":
                 "model_name", ["resnet18", "densenet121", "efficientnet_b0"]
             )
             trial_args.classif_loss = trial.suggest_categorical("classif_loss", ["ce", "hinge"])
-            trial_args.dloss = trial.suggest_categorical("dloss", ["no", "DANN", "inverseTriplet"])
-            trial_args.fgsm = trial.suggest_categorical("fgsm", [0, 1])
+            trial_args.dloss = _suggest_or_fixed_categorical(
+                trial,
+                "dloss",
+                trial_args.dloss,
+                ["no", "DANN", "inverseTriplet"],
+                optimize=getattr(trial_args, "optimize_dloss", 1),
+            )
+            trial_args.fgsm = _suggest_or_fixed_categorical(
+                trial,
+                "fgsm",
+                int(trial_args.fgsm),
+                [0, 1],
+                optimize=getattr(trial_args, "optimize_fgsm", 1),
+            )
             trial_args.normalize = trial.suggest_categorical(
-                "normalize", ["yes", "no", "per_image", "imagenet"]
+                "normalize", ["yes", "no", "imagenet"]
             )
             if str(getattr(trial_args, 'dloss', 'no')).lower() in ["dann", "inversetriplet"]:
                 trial_args.gamma = trial.suggest_float("gamma", 1e-2, 1e2, log=True)
@@ -1557,15 +1659,92 @@ if __name__ == "__main__":
             print(f"[Optuna] Trial {trial_idx}/{n_trials} start")
             _append_trial_runtime_event(trial_args, trial_idx, n_trials, event='started', status='running')
             try:
-                trainer = CNNSupervisedCompare(trial_args)
-                trainer.trial = trial  # Pass trial to trainer for optional pruning/reporting
-                summary_df = trainer.run()
-                if summary_df is None or summary_df.empty or 'valid_mcc' not in summary_df.columns:
-                    score = -1e9
+                repeat_manifest = getattr(trial_args, "repeat_manifest", None)
+                if repeat_manifest:
+                    repeat_rows = pd.read_csv(repeat_manifest, dtype={"scenario_label": str})
+                    repeat_rows = repeat_rows[repeat_rows["scenario_label"].eq(str(getattr(trial_args, "repeat_label", "")))]
+                    repeat_rows = repeat_rows.sort_values("cv_run")
+                    expected_repeats = int(getattr(trial_args, "n_repeats", 5))
+                    if len(repeat_rows) != expected_repeats:
+                        raise ValueError(f"Expected {expected_repeats} repeats for {trial_args.repeat_label}, got {len(repeat_rows)}")
+                    repeat_scores = []
+                    for _, repeat in repeat_rows.iterrows():
+                        repeat_args = argparse.Namespace(**deepcopy(vars(trial_args)))
+                        repeat_args.path = str(repeat["dataset_path"])
+                        repeat_args.n_calibration = int(repeat["inference_train"])
+                        repeat_args.seed = int(repeat["repeat_seed"])
+                        repeat_args.run_tag = (
+                            f"{trial_args.run_tag.rsplit('_P', 1)[0]}"
+                            f"_R{int(repeat['cv_run'])}_CV1"
+                            f"_P{trial_args.repeat_label}_S{int(repeat['repeat_seed'])}"
+                        )
+                        repeat_trainer = CNNSupervisedCompare(repeat_args)
+                        # The objective is the mean after all repeats. A single
+                        # repeat must not prune the shared Optuna trial.
+                        repeat_trainer.trial = None
+                        repeat_summary = repeat_trainer.run()
+                        # A repeat is valid only when every requested CNN/MLP
+                        # variant completed. ``run()`` records failed variants
+                        # alongside successful ones, so checking only for a
+                        # non-empty valid_mcc column could otherwise let a
+                        # partially completed repeat influence Optuna.
+                        expected_variants = 3 if bool(getattr(repeat_args, "compare_all", False)) else 1
+                        repeat_complete = (
+                            repeat_summary is not None
+                            and not repeat_summary.empty
+                            and "valid_mcc" in repeat_summary.columns
+                            and "finished" in repeat_summary.columns
+                            and len(repeat_summary) == expected_variants
+                            and bool(repeat_summary["finished"].fillna(False).astype(bool).all())
+                        )
+                        if not repeat_complete:
+                            repeat_score = -1e9
+                        else:
+                            repeat_score = float(pd.to_numeric(repeat_summary["valid_mcc"], errors="coerce").max())
+                            if not np.isfinite(repeat_score):
+                                repeat_score = -1e9
+                        repeat_scores.append(repeat_score)
+                        _append_repeat_progress_event(
+                            trial_args,
+                            trial_idx,
+                            n_trials,
+                            event='repeat_completed',
+                            status='completed',
+                            repeat_index=int(repeat['cv_run']),
+                            repeat_seed=int(repeat['repeat_seed']),
+                            repeat_score=repeat_score,
+                            repeat_scores=repeat_scores,
+                            params=vars(trial_args),
+                            run_dir=getattr(repeat_trainer, 'run_root', ''),
+                        )
+                    if any(score <= -1e8 for score in repeat_scores):
+                        raise RuntimeError(
+                            "Trial disqualified: at least one repeat did not complete "
+                            "all required CNN/MLP variants"
+                        )
+                    score = float(np.mean(repeat_scores))
+                    _append_repeat_progress_event(
+                        trial_args,
+                        trial_idx,
+                        n_trials,
+                        event='trial_aggregate',
+                        status='completed',
+                        repeat_scores=repeat_scores,
+                        params=vars(trial_args),
+                        run_dir=getattr(repeat_trainer, 'run_root', ''),
+                    )
+                    trial.set_user_attr("repeat_valid_mcc", repeat_scores)
+                    trainer = repeat_trainer
                 else:
-                    score = float(pd.to_numeric(summary_df['valid_mcc'], errors='coerce').max())
-                    if not np.isfinite(score):
+                    trainer = CNNSupervisedCompare(trial_args)
+                    trainer.trial = trial  # Pass trial to trainer for optional pruning/reporting
+                    summary_df = trainer.run()
+                    if summary_df is None or summary_df.empty or 'valid_mcc' not in summary_df.columns:
                         score = -1e9
+                    else:
+                        score = float(pd.to_numeric(summary_df['valid_mcc'], errors='coerce').max())
+                        if not np.isfinite(score):
+                            score = -1e9
                 trial.set_user_attr("run_root", getattr(trainer, 'run_root', ''))
                 _append_trial_runtime_event(trial_args, trial_idx, n_trials, event='completed', status='completed', score=score, run_dir=getattr(trainer, 'run_root', None))
                 print(f"[Optuna] Trial {trial_idx}/{n_trials} done | score={score}")

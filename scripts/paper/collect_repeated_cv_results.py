@@ -14,6 +14,11 @@ from sklearn.metrics import confusion_matrix, matthews_corrcoef, roc_auc_score
 
 
 CLASS_ORDER = ["Normal", "NotNormal", "Wax", "Tube"]
+OPTUNA_PARAM_KEYS = (
+    "model_name", "variant", "lr", "wd", "optimizer_type",
+    "label_smoothing", "classif_loss", "dloss", "gamma", "dist_fct",
+    "dmargin", "fgsm", "epsilon", "normalize", "n_aug", "bs", "new_size",
+)
 
 
 TAG_RE = re.compile(
@@ -112,6 +117,25 @@ def metadata_for(prediction_path: Path, task_root: Path) -> dict:
                 )
                 tag = params.get("run_tag") or payload.get("run_tag")
                 if tag and TAG_RE.match(str(tag)):
+                    # Variant-level metrics.json has the predictions' exact head/
+                    # variant metrics, but the Optuna trial identity and sampled
+                    # parameters live in the run-root run_metadata.json.  Merge
+                    # those args instead of dropping trial_index/hyperparameters.
+                    if filename == "metrics.json":
+                        for ancestor in directory.parents:
+                            if ancestor == task_root.parent:
+                                break
+                            run_metadata_path = ancestor / "run_metadata.json"
+                            if not run_metadata_path.exists():
+                                continue
+                            try:
+                                run_metadata = json.loads(run_metadata_path.read_text())
+                            except (OSError, json.JSONDecodeError):
+                                continue
+                            run_args = run_metadata.get("args", {}) if isinstance(run_metadata, dict) else {}
+                            if isinstance(run_args, dict):
+                                params = {**run_args, **params}
+                            break
                     payload["_params"] = params
                     payload["_metadata_path"] = str(path)
                     return payload
@@ -266,6 +290,12 @@ def main() -> int:
         fields = match.groupdict()
         architecture = architecture_for_candidate(fields["architecture"], metadata, params)
         candidate_id = str(valid_path.parent.relative_to(task_root))
+        optimized_params = metadata.get("optimized_params") or params.get("optimized_params") or {
+            key: params[key] for key in OPTUNA_PARAM_KEYS if key in params
+        }
+        if not isinstance(optimized_params, dict):
+            optimized_params = {}
+        hparams = json.dumps(optimized_params, sort_keys=True)
         common = {
             "candidate_id": candidate_id,
             "run_tag": tag,
@@ -279,6 +309,7 @@ def main() -> int:
             "n_calibration": params.get("n_calibration", metadata.get("n_calibration")),
             "variant": metadata.get("variant", valid_path.parent.name),
             "metadata_path": metadata.get("_metadata_path", ""),
+            "hparams": hparams,
         }
         for split, path in (("valid", valid_path), ("test", test_path)):
             frame = normalized_predictions(path)
@@ -303,12 +334,52 @@ def main() -> int:
     selected_predictions: list[pd.DataFrame] = []
     valid_scores = candidate_scores[candidate_scores["split"].eq("valid")]
     group = ["architecture", "repeat", "fold", "fraction"]
+    expected_repeats = int(contract.get("expected_repeats", 0) or 0)
     for selection_metric in ("mcc", "auc"):
-        ranked = valid_scores.dropna(subset=[selection_metric]).sort_values(
-            group + [selection_metric, "candidate_id"],
-            ascending=[True, True, True, True, False, True],
+        eligible = valid_scores.dropna(subset=[selection_metric, "trial_index"]).copy()
+        eligible["trial_index"] = pd.to_numeric(eligible["trial_index"], errors="coerce")
+        eligible = eligible.dropna(subset=["trial_index"])
+        # Within a shared Optuna trial, compare_all may write multiple variants.
+        # Choose the best variant inside each repeat, then rank the *trial* by
+        # the mean across its complete R1..Rn set.  Never mix trial identities
+        # merely because different candidates won different repeats.
+        trial_repeat_group = ["architecture", "fraction", "trial_index", "repeat", "fold"]
+        ranked = eligible.sort_values(
+            trial_repeat_group + [selection_metric, "candidate_id"],
+            ascending=[True, True, True, True, True, False, True],
         )
-        winners = ranked.drop_duplicates(group, keep="first")
+        per_trial_repeat = ranked.drop_duplicates(trial_repeat_group, keep="first")
+        complete_trial_rows = []
+        for trial_keys, trial_frame in per_trial_repeat.groupby(
+            ["architecture", "fraction", "trial_index"], sort=True
+        ):
+            repeats = sorted(trial_frame["repeat"].astype(int).tolist())
+            required = expected_repeats or max(repeats, default=0)
+            if required <= 0 or repeats != list(range(1, required + 1)):
+                continue
+            if len(trial_frame) != required:
+                continue
+            complete_trial_rows.append({
+                "architecture": trial_keys[0],
+                "fraction": trial_keys[1],
+                "trial_index": trial_keys[2],
+                "trial_mean": float(pd.to_numeric(trial_frame[selection_metric], errors="coerce").mean()),
+            })
+        complete_trials = pd.DataFrame(complete_trial_rows)
+        if complete_trials.empty:
+            continue
+        best_trials = (
+            complete_trials.sort_values(
+                ["architecture", "fraction", "trial_mean", "trial_index"],
+                ascending=[True, True, False, True],
+            )
+            .drop_duplicates(["architecture", "fraction"], keep="first")
+        )
+        winners = per_trial_repeat.merge(
+            best_trials[["architecture", "fraction", "trial_index"]],
+            on=["architecture", "fraction", "trial_index"],
+            how="inner",
+        )
         for winner in winners.to_dict("records"):
             test = candidates[
                 candidates["candidate_id"].eq(winner["candidate_id"])
@@ -327,8 +398,10 @@ def main() -> int:
                 **{key: winner[key] for key in group},
                 "selection_metric": selection_metric,
                 "candidate_id": winner["candidate_id"],
+                "trial_index": int(winner["trial_index"]),
                 "head": winner.get("head"),
                 "n_calibration": winner.get("n_calibration"),
+                "hparams": winner.get("hparams", "{}"),
                 **test_metric_values,
                 **{f"valid_{key}": value for key, value in valid_metric_values.items()},
             })
@@ -361,7 +434,9 @@ def main() -> int:
         repeat_row = {
             **dict(zip(repeat_group, keys)),
             "head": heads[0] if len(heads) == 1 else " | ".join(heads),
+            "trial_index": int(pd.to_numeric(frame["trial_index"], errors="coerce").dropna().iloc[0]),
             "n_calibration": int(calibration.iloc[0]) if not calibration.empty else np.nan,
+            "hparams": (frame["hparams"].dropna().iloc[0] if "hparams" in frame and not frame["hparams"].dropna().empty else "{}"),
             **metrics(frame),
         }
         for metric_name in ("mcc", "auc", "sensitivity", "specificity"):
@@ -396,6 +471,29 @@ def main() -> int:
         expected_repeats = int(contract.get("expected_repeats", 0) or 0)
         if expected_repeats <= 0:
             expected_repeats = max(repeat_ids, default=len(repeat_ids))
+        # A metric-specific winner is eligible only when that metric exists
+        # for every planned repeat.  In particular, ROC AUC is mathematically
+        # undefined for a single-class split; such a repeat is unavailable for
+        # AUC selection rather than silently omitted from the mean.
+        required_metric = pd.to_numeric(
+            ordered.get(f"valid_{selection_metric}"), errors="coerce"
+        )
+        if (
+            expected_repeats <= 0
+            or len(ordered) != expected_repeats
+            or repeat_ids != list(range(1, expected_repeats + 1))
+            or required_metric.isna().any()
+        ):
+            continue
+        required_columns = [
+            f"valid_{metric}" for metric in ("mcc", "auc", "sensitivity", "specificity")
+        ] + [metric for metric in ("mcc", "auc", "sensitivity", "specificity")]
+        if any(
+            column not in selected_folds
+            or pd.to_numeric(selected_folds[column], errors="coerce").notna().sum() != expected_repeats
+            for column in required_columns
+        ):
+            continue
         row["n_repeats"] = int(frame["repeat"].nunique())
         row["expected_repeats"] = expected_repeats
         row["completed_repeat_ids"] = json.dumps(repeat_ids)
@@ -407,7 +505,20 @@ def main() -> int:
             for item in ordered[["repeat", "head"]].itertuples(index=False)
         }
         row["head"] = next(iter(set(head_map.values()))) if len(set(head_map.values())) == 1 else "Mixed"
+        trial_ids = pd.to_numeric(ordered.get("trial_index"), errors="coerce").dropna().astype(int).unique().tolist()
+        if len(trial_ids) != 1:
+            continue
+        row["trial_index"] = trial_ids[0]
         row["head_by_repeat"] = json.dumps(head_map, sort_keys=True)
+        hparams_by_repeat = {}
+        for item in ordered[["repeat", "hparams"]].itertuples(index=False):
+            try:
+                hparams_by_repeat[f"R{int(item.repeat)}"] = json.loads(item.hparams)
+            except (TypeError, json.JSONDecodeError):
+                hparams_by_repeat[f"R{int(item.repeat)}"] = {}
+        row["hparams_by_repeat"] = json.dumps(hparams_by_repeat, sort_keys=True)
+        unique_hparams = {json.dumps(value, sort_keys=True) for value in hparams_by_repeat.values()}
+        row["hparams"] = next(iter(unique_hparams)) if len(unique_hparams) == 1 else row["hparams_by_repeat"]
         row["inference_train_images"] = json.dumps(
             ordered["n_calibration"].dropna().astype(int).tolist()
         )
