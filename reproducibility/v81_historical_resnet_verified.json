@@ -1,0 +1,10 @@
+{
+  "source": "paper_outputs/otitenet_historical_arcface224_reproduction_20261130/reproduction_comparison.json",
+  "sha256": "d4aae92ba36e6af12348d7d44f751c17dd16f1410f5c40470815d8eca575dac0",
+  "historical_mcc_mean": 0.5357125011227419,
+  "historical_mcc_sd": 0.11086101991765801,
+  "historical_auc_mean": 0.807680331518206,
+  "historical_auc_sd": 0.08579778028307995,
+  "ensemble_mcc": 0.557906298795938,
+  "ensemble_auc": 0.9275747508305647
+}

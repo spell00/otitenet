@@ -1,0 +1,621 @@
+{
+  "manuscript": "OtiteNet_v81_figure4_configs_20261130",
+  "metric_order": [
+    "valid_mcc",
+    "valid_auc",
+    "test_mcc",
+    "test_auc"
+  ],
+  "tolerance": 0.0002,
+  "outputs": [
+    {
+      "id": "Figure 1",
+      "description": "Source category counts",
+      "source": "Clinical and source-label inventories; exact original generator missing",
+      "status": "unresolved"
+    },
+    {
+      "id": "Figure 2",
+      "description": "Study design and decision rules",
+      "source": "Patient-grouped split preparation; conceptual drawing source missing",
+      "status": "partial"
+    },
+    {
+      "id": "Figure 3",
+      "description": "Architecture support comparison",
+      "source": "All frozen architecture/recipe pairs, including missing v81 fits; candidate inventory in vision results and vm1 same-fold CSV",
+      "status": "partial"
+    },
+    {
+      "id": "Figure 4",
+      "description": "Selected confusion matrices",
+      "source": "resnet18_AF_IT_FGSM_0p0; dinov2s_CE_IT_FGSM_0p8",
+      "status": "recomputed_plot_original_style_unverified",
+      "generator": "reproducibility/selected_model_analysis.py"
+    },
+    {
+      "id": "Table 1",
+      "description": "Historical source held out",
+      "source": "ResNet18 reproduction_comparison.json; other v81 2026-image model lineage unresolved; do not substitute 1999-image factorial",
+      "status": "partial"
+    },
+    {
+      "id": "Table 2",
+      "description": "Selected family MCC and patient-cluster CIs",
+      "source": "Figure 3 inventory; 3000 bootstrap draws; exact selection and bootstrap generator missing",
+      "status": "partial"
+    },
+    {
+      "id": "Table 3",
+      "description": "ResNet18 and DINOv2-S factorials",
+      "source": "32 explicit configuration/support entries in experiments",
+      "status": "all_32_metrics_verified",
+      "generator": "reproducibility/audit_v81.py"
+    },
+    {
+      "id": "Figure S1",
+      "description": "Paired contrasts",
+      "source": "Same patient-aligned model predictions; Holm adjustment by panel and split; original code missing",
+      "status": "partial"
+    },
+    {
+      "id": "Figure S2",
+      "description": "Fold boxplots",
+      "source": "Selected prediction files by fold; DINOv2-B local0 missing in v81",
+      "status": "partial"
+    },
+    {
+      "id": "Figure S3",
+      "description": "Selective prediction",
+      "source": "dinov2s_CE_IT_FGSM_0p8; symmetric probability margin; exact plotting script missing",
+      "status": "recomputed_plot_original_style_unverified",
+      "generator": "reproducibility/selected_model_analysis.py"
+    },
+    {
+      "id": "Figure S4",
+      "description": "Calibration",
+      "source": "dinov2s_CE_IT_FGSM_0p8; Brier scores and equal-width bins; exact bins/plot script missing",
+      "status": "recomputed_plot_original_style_unverified",
+      "generator": "reproducibility/selected_model_analysis.py"
+    },
+    {
+      "id": "Figure S5",
+      "description": "Threshold curves",
+      "source": "dinov2s_CE_IT_FGSM_0p8; cutoff 0.014264693 selected on validation",
+      "status": "recomputed_plot_original_style_unverified",
+      "generator": "reproducibility/selected_model_analysis.py"
+    },
+    {
+      "id": "Figure S6",
+      "description": "Operating-point confusion matrices",
+      "source": "resnet18_AF_IT_FGSM_0p0 cutoff 0.6; dinov2s_CE_IT_FGSM_0p8 cutoff 0.014264693",
+      "status": "recomputed_plot_original_style_unverified",
+      "generator": "reproducibility/selected_model_analysis.py"
+    },
+    {
+      "id": "Figure S7",
+      "description": "ROC by architecture at 80%",
+      "source": "Ten selected architecture representatives; exact full selection inventory missing",
+      "status": "partial"
+    },
+    {
+      "id": "Figure S8",
+      "description": "ResNet18 threshold analysis",
+      "source": "resnet18_AF_IT_FGSM_0p0; cutoff 0.6; native kNN decision versus inclusive threshold",
+      "status": "recomputed_plot_original_style_unverified",
+      "generator": "reproducibility/selected_model_analysis.py"
+    },
+    {
+      "id": "Figure S9",
+      "description": "Absolute MCC and AUROC CIs",
+      "source": "Seven model families, 3000 patient-cluster bootstrap draws; exact generator missing",
+      "status": "partial"
+    },
+    {
+      "id": "Table S1",
+      "description": "Acquisition and cohort metadata",
+      "source": "Source publications and retained counts; descriptive manual table",
+      "status": "manual"
+    },
+    {
+      "id": "Table S2",
+      "description": "Model-development methods",
+      "source": "Trainer source/configs; descriptive manual table",
+      "status": "manual"
+    },
+    {
+      "id": "Table S3",
+      "description": "Clinical errors",
+      "source": "dinov2s_CE_IT_FGSM_0p8 plus authorized clinical category mapping; manuscript flags regeneration",
+      "status": "pending_regeneration"
+    },
+    {
+      "id": "Table S4",
+      "description": "AUROC with CIs",
+      "source": "Same selected family rows as Table 2; patient-cluster bootstrap generator missing",
+      "status": "partial"
+    }
+  ],
+  "experiments": [
+    {
+      "id": "dinov2s_CE_0p0",
+      "architecture": "DINOv2-S",
+      "recipe": "CE",
+      "support": "0p0",
+      "format": "fold_csv",
+      "path": "dinov2_cv10/convergence/no_fgsm/ce2/0p0_fold*.csv",
+      "trainer": "dinov2_cv10/convergence/v48/ce2_clean.py",
+      "expected": [
+        0.5412,
+        0.8357,
+        0.3583,
+        0.764
+      ]
+    },
+    {
+      "id": "dinov2s_CE_0p8",
+      "architecture": "DINOv2-S",
+      "recipe": "CE",
+      "support": "0p8",
+      "format": "fold_csv",
+      "path": "dinov2_cv10/convergence/no_fgsm/ce2/0p8_fold*.csv",
+      "trainer": "dinov2_cv10/convergence/v48/ce2_clean.py",
+      "expected": [
+        0.8535,
+        0.9322,
+        0.4853,
+        0.8754
+      ]
+    },
+    {
+      "id": "dinov2s_CE_FGSM_0p0",
+      "architecture": "DINOv2-S",
+      "recipe": "CE_FGSM",
+      "support": "0p0",
+      "format": "fold_csv",
+      "path": "dinov2_cv10/convergence/fgsm/ce2/0p0_fold*.csv",
+      "trainer": "dinov2_cv10/convergence/v48/ce2_fgsm.py",
+      "expected": [
+        0.5757,
+        0.851,
+        0.4415,
+        0.8189
+      ]
+    },
+    {
+      "id": "dinov2s_CE_FGSM_0p8",
+      "architecture": "DINOv2-S",
+      "recipe": "CE_FGSM",
+      "support": "0p8",
+      "format": "fold_csv",
+      "path": "dinov2_cv10/convergence/fgsm/ce2/0p8_fold*.csv",
+      "trainer": "dinov2_cv10/convergence/v48/ce2_fgsm.py",
+      "expected": [
+        0.8741,
+        0.9522,
+        0.6838,
+        0.888
+      ]
+    },
+    {
+      "id": "dinov2s_CE_IT_0p0",
+      "architecture": "DINOv2-S",
+      "recipe": "CE_IT",
+      "support": "0p0",
+      "format": "fold_csv",
+      "path": "dinov2_cv10/convergence/no_fgsm/triplet2/0p0_fold*.csv",
+      "trainer": "dinov2_cv10/convergence/triplet2_no_fgsm.py",
+      "expected": [
+        0.5008,
+        0.8196,
+        0.3536,
+        0.7952
+      ]
+    },
+    {
+      "id": "dinov2s_CE_IT_0p8",
+      "architecture": "DINOv2-S",
+      "recipe": "CE_IT",
+      "support": "0p8",
+      "format": "fold_csv",
+      "path": "dinov2_cv10/convergence/no_fgsm/triplet2/0p8_fold*.csv",
+      "trainer": "dinov2_cv10/convergence/triplet2_no_fgsm.py",
+      "expected": [
+        0.896,
+        0.9455,
+        0.6688,
+        0.892
+      ]
+    },
+    {
+      "id": "dinov2s_CE_IT_FGSM_0p0",
+      "architecture": "DINOv2-S",
+      "recipe": "CE_IT_FGSM",
+      "support": "0p0",
+      "format": "fold_csv",
+      "path": "dinov2_cv10/convergence/fgsm/triplet2/0p0_fold*.csv",
+      "trainer": "dinov2_cv10/convergence/triplet2.py",
+      "expected": [
+        0.5975,
+        0.8487,
+        0.4026,
+        0.8052
+      ]
+    },
+    {
+      "id": "dinov2s_CE_IT_FGSM_0p8",
+      "architecture": "DINOv2-S",
+      "recipe": "CE_IT_FGSM",
+      "support": "0p8",
+      "format": "fold_csv",
+      "path": "dinov2_cv10/convergence/fgsm/triplet2/0p8_fold*.csv",
+      "trainer": "dinov2_cv10/convergence/triplet2.py",
+      "expected": [
+        0.896,
+        0.9575,
+        0.6581,
+        0.9247
+      ]
+    },
+    {
+      "id": "dinov2s_AF_0p0",
+      "architecture": "DINOv2-S",
+      "recipe": "AF",
+      "support": "0p0",
+      "format": "fold_csv",
+      "path": "dinov2_cv10/convergence/arcface2/AF/0p0_fold*.csv",
+      "trainer": "dinov2_cv10/convergence/arcface2_factorial_20261127.py",
+      "expected": [
+        0.5796,
+        0.8105,
+        0.3055,
+        0.7656
+      ]
+    },
+    {
+      "id": "dinov2s_AF_0p8",
+      "architecture": "DINOv2-S",
+      "recipe": "AF",
+      "support": "0p8",
+      "format": "fold_csv",
+      "path": "dinov2_cv10/convergence/arcface2/AF/0p8_fold*.csv",
+      "trainer": "dinov2_cv10/convergence/arcface2_factorial_20261127.py",
+      "expected": [
+        0.5579,
+        0.9108,
+        0.5165,
+        0.8679
+      ]
+    },
+    {
+      "id": "dinov2s_AF_FGSM_0p0",
+      "architecture": "DINOv2-S",
+      "recipe": "AF_FGSM",
+      "support": "0p0",
+      "format": "fold_csv",
+      "path": "dinov2_cv10/convergence/arcface2/AF_FGSM/0p0_fold*.csv",
+      "trainer": "dinov2_cv10/convergence/arcface2_factorial_20261127.py",
+      "expected": [
+        0.1671,
+        0.662,
+        0.0806,
+        0.6337
+      ]
+    },
+    {
+      "id": "dinov2s_AF_FGSM_0p8",
+      "architecture": "DINOv2-S",
+      "recipe": "AF_FGSM",
+      "support": "0p8",
+      "format": "fold_csv",
+      "path": "dinov2_cv10/convergence/arcface2/AF_FGSM/0p8_fold*.csv",
+      "trainer": "dinov2_cv10/convergence/arcface2_factorial_20261127.py",
+      "expected": [
+        0.2158,
+        0.6777,
+        0.1057,
+        0.6585
+      ]
+    },
+    {
+      "id": "dinov2s_AF_IT_0p0",
+      "architecture": "DINOv2-S",
+      "recipe": "AF_IT",
+      "support": "0p0",
+      "format": "fold_csv",
+      "path": "dinov2_cv10/convergence/arcface2/AF_IT/0p0_fold*.csv",
+      "trainer": "dinov2_cv10/convergence/arcface2_factorial_20261127.py",
+      "expected": [
+        0.5828,
+        0.8429,
+        0.4026,
+        0.7616
+      ]
+    },
+    {
+      "id": "dinov2s_AF_IT_0p8",
+      "architecture": "DINOv2-S",
+      "recipe": "AF_IT",
+      "support": "0p8",
+      "format": "fold_csv",
+      "path": "dinov2_cv10/convergence/arcface2/AF_IT/0p8_fold*.csv",
+      "trainer": "dinov2_cv10/convergence/arcface2_factorial_20261127.py",
+      "expected": [
+        0.3987,
+        0.8751,
+        0.3205,
+        0.8244
+      ]
+    },
+    {
+      "id": "dinov2s_AF_IT_FGSM_0p0",
+      "architecture": "DINOv2-S",
+      "recipe": "AF_IT_FGSM",
+      "support": "0p0",
+      "format": "fold_csv",
+      "path": "dinov2_cv10/convergence/arcface2/AF_IT_FGSM/0p0_fold*.csv",
+      "trainer": "dinov2_cv10/convergence/arcface2_factorial_20261127.py",
+      "expected": [
+        0.1156,
+        0.5805,
+        -0.0356,
+        0.4939
+      ]
+    },
+    {
+      "id": "dinov2s_AF_IT_FGSM_0p8",
+      "architecture": "DINOv2-S",
+      "recipe": "AF_IT_FGSM",
+      "support": "0p8",
+      "format": "fold_csv",
+      "path": "dinov2_cv10/convergence/arcface2/AF_IT_FGSM/0p8_fold*.csv",
+      "trainer": "dinov2_cv10/convergence/arcface2_factorial_20261127.py",
+      "expected": [
+        0.1705,
+        0.6387,
+        0.0725,
+        0.5924
+      ]
+    },
+    {
+      "id": "resnet18_CE_0p0",
+      "architecture": "ResNet18",
+      "recipe": "CE",
+      "support": "0p0",
+      "format": "pooled_csv",
+      "path": "paper_outputs/otitenet_resnet18_ce224_baseline_20261127/binary/0p0",
+      "trainer": "scripts/paper/run_resnet18_ce224_baseline_20261127.py",
+      "expected": [
+        0.5502,
+        0.931,
+        0.4997,
+        0.9184
+      ]
+    },
+    {
+      "id": "resnet18_CE_0p8",
+      "architecture": "ResNet18",
+      "recipe": "CE",
+      "support": "0p8",
+      "format": "pooled_csv",
+      "path": "paper_outputs/otitenet_resnet18_ce224_baseline_20261127/binary/0p8",
+      "trainer": "scripts/paper/run_resnet18_ce224_baseline_20261127.py",
+      "expected": [
+        0.8123,
+        0.9635,
+        0.5494,
+        0.9082
+      ]
+    },
+    {
+      "id": "resnet18_CE_FGSM_0p0",
+      "architecture": "ResNet18",
+      "recipe": "CE_FGSM",
+      "support": "0p0",
+      "format": "pooled_csv",
+      "path": "paper_outputs/otitenet_resnet18_ce224_factorial_20261130/CE_FGSM/binary/0p0",
+      "trainer": "scripts/paper/run_resnet18_ce224_factorial_20261130.py",
+      "expected": [
+        0.5676,
+        0.933,
+        0.4808,
+        0.8475
+      ]
+    },
+    {
+      "id": "resnet18_CE_FGSM_0p8",
+      "architecture": "ResNet18",
+      "recipe": "CE_FGSM",
+      "support": "0p8",
+      "format": "pooled_csv",
+      "path": "paper_outputs/otitenet_resnet18_ce224_factorial_20261130/CE_FGSM/binary/0p8",
+      "trainer": "scripts/paper/run_resnet18_ce224_factorial_20261130.py",
+      "expected": [
+        0.7696,
+        0.9522,
+        0.4391,
+        0.8811
+      ]
+    },
+    {
+      "id": "resnet18_CE_IT_0p0",
+      "architecture": "ResNet18",
+      "recipe": "CE_IT",
+      "support": "0p0",
+      "format": "pooled_csv",
+      "path": "paper_outputs/otitenet_resnet18_ce224_factorial_20261130/CE_IT/binary/0p0",
+      "trainer": "scripts/paper/run_resnet18_ce224_factorial_20261130.py",
+      "expected": [
+        0.5705,
+        0.9214,
+        0.4695,
+        0.8599
+      ]
+    },
+    {
+      "id": "resnet18_CE_IT_0p8",
+      "architecture": "ResNet18",
+      "recipe": "CE_IT",
+      "support": "0p8",
+      "format": "pooled_csv",
+      "path": "paper_outputs/otitenet_resnet18_ce224_factorial_20261130/CE_IT/binary/0p8",
+      "trainer": "scripts/paper/run_resnet18_ce224_factorial_20261130.py",
+      "expected": [
+        0.7833,
+        0.9548,
+        0.6004,
+        0.9121
+      ]
+    },
+    {
+      "id": "resnet18_CE_IT_FGSM_0p0",
+      "architecture": "ResNet18",
+      "recipe": "CE_IT_FGSM",
+      "support": "0p0",
+      "format": "pooled_csv",
+      "path": "paper_outputs/otitenet_resnet18_ce224_factorial_20261130/CE_IT_FGSM/binary/0p0",
+      "trainer": "scripts/paper/run_resnet18_ce224_factorial_20261130.py",
+      "expected": [
+        0.61,
+        0.9527,
+        0.4383,
+        0.8938
+      ]
+    },
+    {
+      "id": "resnet18_CE_IT_FGSM_0p8",
+      "architecture": "ResNet18",
+      "recipe": "CE_IT_FGSM",
+      "support": "0p8",
+      "format": "pooled_csv",
+      "path": "paper_outputs/otitenet_resnet18_ce224_factorial_20261130/CE_IT_FGSM/binary/0p8",
+      "trainer": "scripts/paper/run_resnet18_ce224_factorial_20261130.py",
+      "expected": [
+        0.7439,
+        0.9325,
+        0.6147,
+        0.9433
+      ]
+    },
+    {
+      "id": "resnet18_AF_0p0",
+      "architecture": "ResNet18",
+      "recipe": "AF",
+      "support": "0p0",
+      "format": "pooled_csv",
+      "path": "paper_outputs/otitenet_arcface224_factorial_20261126/AF/binary/0p0",
+      "trainer": "scripts/paper/run_arcface224_factorial_20261126.py",
+      "expected": [
+        0.7322,
+        0.9506,
+        0.4759,
+        0.8726
+      ]
+    },
+    {
+      "id": "resnet18_AF_0p8",
+      "architecture": "ResNet18",
+      "recipe": "AF",
+      "support": "0p8",
+      "format": "pooled_csv",
+      "path": "paper_outputs/otitenet_arcface224_factorial_20261126/AF/binary/0p8",
+      "trainer": "scripts/paper/run_arcface224_factorial_20261126.py",
+      "expected": [
+        0.8758,
+        0.9327,
+        0.5878,
+        0.8566
+      ]
+    },
+    {
+      "id": "resnet18_AF_FGSM_0p0",
+      "architecture": "ResNet18",
+      "recipe": "AF_FGSM",
+      "support": "0p0",
+      "format": "pooled_csv",
+      "path": "paper_outputs/otitenet_arcface224_factorial_20261126/AF_FGSM/binary/0p0",
+      "trainer": "scripts/paper/run_arcface224_factorial_20261126.py",
+      "expected": [
+        0.7087,
+        0.9155,
+        0.5168,
+        0.8583
+      ]
+    },
+    {
+      "id": "resnet18_AF_FGSM_0p8",
+      "architecture": "ResNet18",
+      "recipe": "AF_FGSM",
+      "support": "0p8",
+      "format": "pooled_csv",
+      "path": "paper_outputs/otitenet_arcface224_factorial_20261126/AF_FGSM/binary/0p8",
+      "trainer": "scripts/paper/run_arcface224_factorial_20261126.py",
+      "expected": [
+        0.7687,
+        0.9049,
+        0.4557,
+        0.7919
+      ]
+    },
+    {
+      "id": "resnet18_AF_IT_0p0",
+      "architecture": "ResNet18",
+      "recipe": "AF_IT",
+      "support": "0p0",
+      "format": "pooled_csv",
+      "path": "paper_outputs/otitenet_arcface224_factorial_20261126/AF_IT/binary/0p0",
+      "trainer": "scripts/paper/run_arcface224_factorial_20261126.py",
+      "expected": [
+        0.7599,
+        0.9099,
+        0.5494,
+        0.9072
+      ]
+    },
+    {
+      "id": "resnet18_AF_IT_0p8",
+      "architecture": "ResNet18",
+      "recipe": "AF_IT",
+      "support": "0p8",
+      "format": "pooled_csv",
+      "path": "paper_outputs/otitenet_arcface224_factorial_20261126/AF_IT/binary/0p8",
+      "trainer": "scripts/paper/run_arcface224_factorial_20261126.py",
+      "expected": [
+        0.8789,
+        0.9291,
+        0.5751,
+        0.8996
+      ]
+    },
+    {
+      "id": "resnet18_AF_IT_FGSM_0p0",
+      "architecture": "ResNet18",
+      "recipe": "AF_IT_FGSM",
+      "support": "0p0",
+      "format": "pooled_csv",
+      "path": "paper_outputs/otitenet_fixed2pct08_resolution_ablation_20261111/direct224/binary/0p0",
+      "trainer": "scripts/paper/run_fixed2pct08_resolution_ablation_20261111.py",
+      "expected": [
+        0.8278,
+        0.9128,
+        0.4742,
+        0.8537
+      ]
+    },
+    {
+      "id": "resnet18_AF_IT_FGSM_0p8",
+      "architecture": "ResNet18",
+      "recipe": "AF_IT_FGSM",
+      "support": "0p8",
+      "format": "pooled_csv",
+      "path": "paper_outputs/otitenet_fixed2pct08_resolution_ablation_20261111/direct224/binary/0p8",
+      "trainer": "scripts/paper/run_fixed2pct08_resolution_ablation_20261111.py",
+      "expected": [
+        0.8278,
+        0.9189,
+        0.5074,
+        0.8848
+      ]
+    }
+  ]
+}

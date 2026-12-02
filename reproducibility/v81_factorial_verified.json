@@ -1,0 +1,1794 @@
+{
+  "dinov2s_CE_0p0": {
+    "metrics": {
+      "valid": {
+        "mcc": 0.541165168408969,
+        "auc": 0.8357142857142857,
+        "confusion": [
+          [
+            190,
+            25
+          ],
+          [
+            6,
+            22
+          ]
+        ],
+        "brier": 0.11227956205993253
+      },
+      "test": {
+        "mcc": 0.3583107168512774,
+        "auc": 0.763953488372093,
+        "confusion": [
+          [
+            182,
+            33
+          ],
+          [
+            11,
+            17
+          ]
+        ],
+        "brier": 0.1446314548027814
+      }
+    },
+    "values": [
+      0.541165168408969,
+      0.8357142857142857,
+      0.3583107168512774,
+      0.763953488372093
+    ],
+    "expected": [
+      0.5412,
+      0.8357,
+      0.3583,
+      0.764
+    ],
+    "max_delta": 4.6511627907031006e-05,
+    "sha256": {
+      "dinov2_cv10/convergence/no_fgsm/ce2/0p0_fold01.csv": "39a4875fe8ca501e6e299701943cf93cf7e9980187e117263e47999305a50e92",
+      "dinov2_cv10/convergence/no_fgsm/ce2/0p0_fold02.csv": "657c1cd0000005f7cc7e30e41485bbf7ccbae88d14cb911af0cbe57048fd1567",
+      "dinov2_cv10/convergence/no_fgsm/ce2/0p0_fold03.csv": "2ba1a4a2d3de47dc158aaa1e38981d58ee182d8ace03e97e35eb18a857cb34cb",
+      "dinov2_cv10/convergence/no_fgsm/ce2/0p0_fold04.csv": "b125da8d0f1cceea2c52adbbbef2c7aad1ab0ae109cc30eae775f8bd5979ed04",
+      "dinov2_cv10/convergence/no_fgsm/ce2/0p0_fold05.csv": "950ed8c99005f92aa518c2e8db726bdf3ec32aeee55b6a7c784d04355d5fcfee",
+      "dinov2_cv10/convergence/no_fgsm/ce2/0p0_fold06.csv": "ed9f6e1a1b151915cc5b55d1735dd9ee345533c6250818dd7c56fb11ca069859",
+      "dinov2_cv10/convergence/no_fgsm/ce2/0p0_fold07.csv": "27718bb6e7ce63900a2029993fab8f7da055264e92ebb68fd0bf3978063ea27e",
+      "dinov2_cv10/convergence/no_fgsm/ce2/0p0_fold08.csv": "da38192af4b840e6ecb538814d50e4bca3452e7139c674f38925555eb3adee48",
+      "dinov2_cv10/convergence/no_fgsm/ce2/0p0_fold09.csv": "8c5f152a2e85171b3782c3eb37911019a054ddb23f7a94e85319227abae4dc5d",
+      "dinov2_cv10/convergence/no_fgsm/ce2/0p0_fold10.csv": "a0dffe26c3598b8a715bacea99a4932aa38ad835417297df81ef361a4aa96568"
+    },
+    "status": "match"
+  },
+  "dinov2s_CE_0p8": {
+    "metrics": {
+      "valid": {
+        "mcc": 0.8535393356028995,
+        "auc": 0.9322259136212625,
+        "confusion": [
+          [
+            213,
+            2
+          ],
+          [
+            5,
+            23
+          ]
+        ],
+        "brier": 0.04145074540354034
+      },
+      "test": {
+        "mcc": 0.48530827486628514,
+        "auc": 0.8754152823920266,
+        "confusion": [
+          [
+            207,
+            8
+          ],
+          [
+            15,
+            13
+          ]
+        ],
+        "brier": 0.06923116646947541
+      }
+    },
+    "values": [
+      0.8535393356028995,
+      0.9322259136212625,
+      0.48530827486628514,
+      0.8754152823920266
+    ],
+    "expected": [
+      0.8535,
+      0.9322,
+      0.4853,
+      0.8754
+    ],
+    "max_delta": 3.933560289948179e-05,
+    "sha256": {
+      "dinov2_cv10/convergence/no_fgsm/ce2/0p8_fold01.csv": "af4447c484a08cf42a889f565ee0b3726bc60f45921d261c9fb25764527d2cd7",
+      "dinov2_cv10/convergence/no_fgsm/ce2/0p8_fold02.csv": "0640f569ac2841302c452ccdd02b41a50a3dec77626f19363fccf1ad87657164",
+      "dinov2_cv10/convergence/no_fgsm/ce2/0p8_fold03.csv": "5058e1b7e76e6a6919840e59c952247abc3a7070ae2b5472362e68e7ec89339a",
+      "dinov2_cv10/convergence/no_fgsm/ce2/0p8_fold04.csv": "3cbf2f7515ea44ca8ef60b40bb55530ee6bc32305bc8533bd15d405defb09ea7",
+      "dinov2_cv10/convergence/no_fgsm/ce2/0p8_fold05.csv": "394d5fe04c7a2614fbc213032f28176c80f3eaa5a937e9ca840aece84a0afab5",
+      "dinov2_cv10/convergence/no_fgsm/ce2/0p8_fold06.csv": "1242f2c15cbccdcee714e569810090fb37aac6b235ef88b08e85fd1f91464c2a",
+      "dinov2_cv10/convergence/no_fgsm/ce2/0p8_fold07.csv": "7ffc958cb8e278e66c6f32d435ab5f5042d841487c08639a5441024d965634d9",
+      "dinov2_cv10/convergence/no_fgsm/ce2/0p8_fold08.csv": "e24767c442c5d5b97d2f9cc8c2c167dc3aa343ef6948885ebf4c40029c134ed8",
+      "dinov2_cv10/convergence/no_fgsm/ce2/0p8_fold09.csv": "a7e2fd46814d0fc0a3ea78283d9b98496d0eeb9e82f8ddebe026b27da1fbd921",
+      "dinov2_cv10/convergence/no_fgsm/ce2/0p8_fold10.csv": "40d200ae8898152e7aa69f216810067a35799667cf0338ed189a4b7221c16897"
+    },
+    "status": "match"
+  },
+  "dinov2s_CE_FGSM_0p0": {
+    "metrics": {
+      "valid": {
+        "mcc": 0.5756554534724486,
+        "auc": 0.8509966777408637,
+        "confusion": [
+          [
+            194,
+            21
+          ],
+          [
+            6,
+            22
+          ]
+        ],
+        "brier": 0.10149950833432626
+      },
+      "test": {
+        "mcc": 0.4414981181168432,
+        "auc": 0.8189368770764119,
+        "confusion": [
+          [
+            199,
+            16
+          ],
+          [
+            13,
+            15
+          ]
+        ],
+        "brier": 0.09787706704502042
+      }
+    },
+    "values": [
+      0.5756554534724486,
+      0.8509966777408637,
+      0.4414981181168432,
+      0.8189368770764119
+    ],
+    "expected": [
+      0.5757,
+      0.851,
+      0.4415,
+      0.8189
+    ],
+    "max_delta": 4.454652755137012e-05,
+    "sha256": {
+      "dinov2_cv10/convergence/fgsm/ce2/0p0_fold01.csv": "f946d6274d889f5ffb02c5d2cbac6fcc0c0eca17ad15c6865d65fdb2c488b63c",
+      "dinov2_cv10/convergence/fgsm/ce2/0p0_fold02.csv": "5fe565301a4a6353922d8c4be6c2c70a86584fd8f3bbe613ee6aef715802749b",
+      "dinov2_cv10/convergence/fgsm/ce2/0p0_fold03.csv": "9b9a1b73198f7afc212fb47b32cc6e730f139009aac2abf29ab3e1a2af423ac4",
+      "dinov2_cv10/convergence/fgsm/ce2/0p0_fold04.csv": "42bc970c247ebe5cd4b6a0d074f108e790e45217c6733800a861ff514e7b0201",
+      "dinov2_cv10/convergence/fgsm/ce2/0p0_fold05.csv": "3087a3de2d8232d7a6b1a021087c7ed7499a95a5b3f0af2978ed44d8d4a8971d",
+      "dinov2_cv10/convergence/fgsm/ce2/0p0_fold06.csv": "b3084a88888c43867d43e2d5e8655fff70d5d60970a2dc1993f59659fd39c4b1",
+      "dinov2_cv10/convergence/fgsm/ce2/0p0_fold07.csv": "a7687743ac9ea5dca48842850d87d1607d33007b369b441675b1812662043de4",
+      "dinov2_cv10/convergence/fgsm/ce2/0p0_fold08.csv": "415471fb558a79a90a503f5133da8e0906e7d10fa356aaf6fcb6a210e652e57b",
+      "dinov2_cv10/convergence/fgsm/ce2/0p0_fold09.csv": "ef725172c20dfa87447d8eccc3dc3efbfbbf98e5641276a2e41fb754c1e00fd8",
+      "dinov2_cv10/convergence/fgsm/ce2/0p0_fold10.csv": "381465ccebebf44e3ba81761f5c194dc76a7605da39860f318269463a8efb637"
+    },
+    "status": "match"
+  },
+  "dinov2s_CE_FGSM_0p8": {
+    "metrics": {
+      "valid": {
+        "mcc": 0.8741264957483756,
+        "auc": 0.9521594684385382,
+        "confusion": [
+          [
+            214,
+            1
+          ],
+          [
+            5,
+            23
+          ]
+        ],
+        "brier": 0.032799191292113866
+      },
+      "test": {
+        "mcc": 0.683844053498989,
+        "auc": 0.8880398671096346,
+        "confusion": [
+          [
+            209,
+            6
+          ],
+          [
+            9,
+            19
+          ]
+        ],
+        "brier": 0.05025877812564366
+      }
+    },
+    "values": [
+      0.8741264957483756,
+      0.9521594684385382,
+      0.683844053498989,
+      0.8880398671096346
+    ],
+    "expected": [
+      0.8741,
+      0.9522,
+      0.6838,
+      0.888
+    ],
+    "max_delta": 4.4053498989060635e-05,
+    "sha256": {
+      "dinov2_cv10/convergence/fgsm/ce2/0p8_fold01.csv": "89b69d45fbb4f1bbf2e2ebd51f8ebe0c969aea4009362ff13cf870cef2e80167",
+      "dinov2_cv10/convergence/fgsm/ce2/0p8_fold02.csv": "a9a3c7ab33866bcaa0ffc6ac3450f0cbca1fdb9069b716625075f5569150c162",
+      "dinov2_cv10/convergence/fgsm/ce2/0p8_fold03.csv": "b80e0da76fae502dca88c270e2603e5bad6f43a4be4b8f4e92421963aa5520f7",
+      "dinov2_cv10/convergence/fgsm/ce2/0p8_fold04.csv": "aa9d43bbc286b9f861a96c601969273c904bbedace313ea0c087a7d8835da318",
+      "dinov2_cv10/convergence/fgsm/ce2/0p8_fold05.csv": "029f44f6f24d62368fccb9a01e55ffbe82fe173f15cb8bfa61b98593bc26d2c6",
+      "dinov2_cv10/convergence/fgsm/ce2/0p8_fold06.csv": "cd7a0dbdeaa7860b3646544ec0d04a6a02938b6e8cd8c0c34b73efb40636b95c",
+      "dinov2_cv10/convergence/fgsm/ce2/0p8_fold07.csv": "e46bf419bd621c2854f6d9b0e4db6e492784d04989d25917363c9aaad8a33f5f",
+      "dinov2_cv10/convergence/fgsm/ce2/0p8_fold08.csv": "329da5c74c3c0990f899f6fcb3a69e8202a4d46f59e73d4effbe566c88b3d2af",
+      "dinov2_cv10/convergence/fgsm/ce2/0p8_fold09.csv": "06df36338f2178721117125883c820aa2f43bf799cdcf6f74034352e117ef5b8",
+      "dinov2_cv10/convergence/fgsm/ce2/0p8_fold10.csv": "f6073c7a113bf7a7a7bb0f31406903d6ef63613dd377b539629c618d3406d333"
+    },
+    "status": "match"
+  },
+  "dinov2s_CE_IT_0p0": {
+    "metrics": {
+      "valid": {
+        "mcc": 0.5007675236087622,
+        "auc": 0.8196013289036544,
+        "confusion": [
+          [
+            188,
+            27
+          ],
+          [
+            7,
+            21
+          ]
+        ],
+        "brier": 0.12171095588335432
+      },
+      "test": {
+        "mcc": 0.3536329171993033,
+        "auc": 0.7951827242524917,
+        "confusion": [
+          [
+            189,
+            26
+          ],
+          [
+            13,
+            15
+          ]
+        ],
+        "brier": 0.1188423289314886
+      }
+    },
+    "values": [
+      0.5007675236087622,
+      0.8196013289036544,
+      0.3536329171993033,
+      0.7951827242524917
+    ],
+    "expected": [
+      0.5008,
+      0.8196,
+      0.3536,
+      0.7952
+    ],
+    "max_delta": 3.291719930326176e-05,
+    "sha256": {
+      "dinov2_cv10/convergence/no_fgsm/triplet2/0p0_fold01.csv": "a9e4d0966ec18a1fe358702300640b372a4909a644459a287351e162f2311e60",
+      "dinov2_cv10/convergence/no_fgsm/triplet2/0p0_fold02.csv": "33fa53f654e35125c53fe42231bcb889cc86a9093996cd93b99060d57bb01e3a",
+      "dinov2_cv10/convergence/no_fgsm/triplet2/0p0_fold03.csv": "2a302f0621927f5235d54c2355b3ecad6e71f3f0c757976073652b6f1928a4e4",
+      "dinov2_cv10/convergence/no_fgsm/triplet2/0p0_fold04.csv": "e236efd74a01c3c291c84bb1d65a1f32b7bf0741762077a6b07f4e982edf058b",
+      "dinov2_cv10/convergence/no_fgsm/triplet2/0p0_fold05.csv": "59009504430001bb1f38e3e658e4a0c4a200821b98c4d606509e74ae1e58ec76",
+      "dinov2_cv10/convergence/no_fgsm/triplet2/0p0_fold06.csv": "bc4c1dd35a9e5b9004c568f0eb5ca97586d06f22ef0b67a168cb34d419d3e0b7",
+      "dinov2_cv10/convergence/no_fgsm/triplet2/0p0_fold07.csv": "03532a4ca0b6a9dd4c9bbc3b304ca2e7790617d615441f64b2a5f19356101a86",
+      "dinov2_cv10/convergence/no_fgsm/triplet2/0p0_fold08.csv": "bca67806830436eb8996f4f4c52836b8cc2887cf6ffcc6d5557f57280f0e6e24",
+      "dinov2_cv10/convergence/no_fgsm/triplet2/0p0_fold09.csv": "d5fdd348038bbc5cdca57797a08c9807b6b17d63ffc874bed22c7eac324abaf7",
+      "dinov2_cv10/convergence/no_fgsm/triplet2/0p0_fold10.csv": "6d952fd17a18cbe2c52a5ff7a0e8c11752048ffd7efb6bd7f50c179bcff8c6d6"
+    },
+    "status": "match"
+  },
+  "dinov2s_CE_IT_0p8": {
+    "metrics": {
+      "valid": {
+        "mcc": 0.8959686045056157,
+        "auc": 0.945514950166113,
+        "confusion": [
+          [
+            215,
+            0
+          ],
+          [
+            5,
+            23
+          ]
+        ],
+        "brier": 0.0323227281514458
+      },
+      "test": {
+        "mcc": 0.6687853822836438,
+        "auc": 0.8920265780730897,
+        "confusion": [
+          [
+            211,
+            4
+          ],
+          [
+            11,
+            17
+          ]
+        ],
+        "brier": 0.05341259163215753
+      }
+    },
+    "values": [
+      0.8959686045056157,
+      0.945514950166113,
+      0.6687853822836438,
+      0.8920265780730897
+    ],
+    "expected": [
+      0.896,
+      0.9455,
+      0.6688,
+      0.892
+    ],
+    "max_delta": 3.1395494384356404e-05,
+    "sha256": {
+      "dinov2_cv10/convergence/no_fgsm/triplet2/0p8_fold01.csv": "1875ba09ae1459d1adb75817f2e6141e0646263fb573fa5e619ceff4bb9633c1",
+      "dinov2_cv10/convergence/no_fgsm/triplet2/0p8_fold02.csv": "3f666d11fa034ca65b079e54d7f111f46fe0089df73e7b76fc0639a6a9c98669",
+      "dinov2_cv10/convergence/no_fgsm/triplet2/0p8_fold03.csv": "24fc7b6902e3f79ee55b88a8d9fc9c85f28f801b3bd5a1523f6a6b776a84a4a8",
+      "dinov2_cv10/convergence/no_fgsm/triplet2/0p8_fold04.csv": "4e142922b932026d3d414bfb3617cbb941478cbf18c869eb509e13e658045041",
+      "dinov2_cv10/convergence/no_fgsm/triplet2/0p8_fold05.csv": "0e97f28405cb78081ed886449f801daa8a9a0dd89a972f7c0aa181dc1bd2efff",
+      "dinov2_cv10/convergence/no_fgsm/triplet2/0p8_fold06.csv": "e34720241b76f53d88641d99f290813be92a7fb4ada3b0cec6f5489f9b55a25a",
+      "dinov2_cv10/convergence/no_fgsm/triplet2/0p8_fold07.csv": "a42cf5fb608547d9fabe5406c80bb30f52b1d4d38b20e70234fa381bef43af63",
+      "dinov2_cv10/convergence/no_fgsm/triplet2/0p8_fold08.csv": "370bb7ee75f8ce1e03d2f7b89eb6cc5bf61baa37da71829bb3ecb5700379e71b",
+      "dinov2_cv10/convergence/no_fgsm/triplet2/0p8_fold09.csv": "252409c9853db9e653a32d8deaea0db8c92471e5a19d6cd5519e1e46bc5075a4",
+      "dinov2_cv10/convergence/no_fgsm/triplet2/0p8_fold10.csv": "98f979571c0475b911749f2b35bd420e4d9844e71790cf3417b246e41aae5dd5"
+    },
+    "status": "match"
+  },
+  "dinov2s_CE_IT_FGSM_0p0": {
+    "metrics": {
+      "valid": {
+        "mcc": 0.5975079772143433,
+        "auc": 0.848671096345515,
+        "confusion": [
+          [
+            201,
+            14
+          ],
+          [
+            8,
+            20
+          ]
+        ],
+        "brier": 0.09022880358762188
+      },
+      "test": {
+        "mcc": 0.40256246438456184,
+        "auc": 0.8051495016611295,
+        "confusion": [
+          [
+            195,
+            20
+          ],
+          [
+            13,
+            15
+          ]
+        ],
+        "brier": 0.10008261665537209
+      }
+    },
+    "values": [
+      0.5975079772143433,
+      0.848671096345515,
+      0.40256246438456184,
+      0.8051495016611295
+    ],
+    "expected": [
+      0.5975,
+      0.8487,
+      0.4026,
+      0.8052
+    ],
+    "max_delta": 5.049833887049715e-05,
+    "sha256": {
+      "dinov2_cv10/convergence/fgsm/triplet2/0p0_fold01.csv": "e98a5399c5ca5444e3e3d52dd6a82bfc4f11a81612fee83e726564557c923769",
+      "dinov2_cv10/convergence/fgsm/triplet2/0p0_fold02.csv": "cb61183287923bbc2696ae0b01af422914811948f27f3232e4bd8a7c3d6351d2",
+      "dinov2_cv10/convergence/fgsm/triplet2/0p0_fold03.csv": "018bba779b13e2d5b38af696ac4084aa6471aa42423686fa403fb7e41aca9cc4",
+      "dinov2_cv10/convergence/fgsm/triplet2/0p0_fold04.csv": "8673ccbeeeb607a638cf279b1df98da805535981a92ccc0ef60cf25ec325b04b",
+      "dinov2_cv10/convergence/fgsm/triplet2/0p0_fold05.csv": "7cd4c76c6410b7f97f507ebac897a7dd104cac1a5ca440dbfa7bea3cb99deeda",
+      "dinov2_cv10/convergence/fgsm/triplet2/0p0_fold06.csv": "a7c294d7fee6e28f3d243c73851a335f9b1420261048b7e4484f1c489ce0876a",
+      "dinov2_cv10/convergence/fgsm/triplet2/0p0_fold07.csv": "bec30155380e5e81b78773402cc76c0e27ae80d5dd8ab81976afe3acc8685e53",
+      "dinov2_cv10/convergence/fgsm/triplet2/0p0_fold08.csv": "88491fe983f30f4117ec1cdad107e4d5d5740629062bd79967cc9a9b86880027",
+      "dinov2_cv10/convergence/fgsm/triplet2/0p0_fold09.csv": "269a6de22f343e94e002924f75b4e2f8c6f4e920a4abf2a94025b65f0d9cf13a",
+      "dinov2_cv10/convergence/fgsm/triplet2/0p0_fold10.csv": "ad5eb04f50c814c0d564ba4296c3c78e2f3ca5fc43fefa884b7a1e8fdf754ea6"
+    },
+    "status": "match"
+  },
+  "dinov2s_CE_IT_FGSM_0p8": {
+    "metrics": {
+      "valid": {
+        "mcc": 0.8959686045056157,
+        "auc": 0.9574750830564784,
+        "confusion": [
+          [
+            215,
+            0
+          ],
+          [
+            5,
+            23
+          ]
+        ],
+        "brier": 0.03199190547150139
+      },
+      "test": {
+        "mcc": 0.6581281853285513,
+        "auc": 0.924750830564784,
+        "confusion": [
+          [
+            209,
+            6
+          ],
+          [
+            10,
+            18
+          ]
+        ],
+        "brier": 0.05239086783415881
+      }
+    },
+    "values": [
+      0.8959686045056157,
+      0.9574750830564784,
+      0.6581281853285513,
+      0.924750830564784
+    ],
+    "expected": [
+      0.896,
+      0.9575,
+      0.6581,
+      0.9247
+    ],
+    "max_delta": 5.0830564784054566e-05,
+    "sha256": {
+      "dinov2_cv10/convergence/fgsm/triplet2/0p8_fold01.csv": "e2c2cf0af68bc8f301ca6fa60af11e263a60c7e37aa96ff816d52d272a33fd97",
+      "dinov2_cv10/convergence/fgsm/triplet2/0p8_fold02.csv": "151a80af9cc969f32d55cf8f824f02473d66d1b27ff640f4bad38980c2a2ac85",
+      "dinov2_cv10/convergence/fgsm/triplet2/0p8_fold03.csv": "c4b8e753641e2ad811fb9047ad816cb44f91de234f19fa987b9dce20d216e264",
+      "dinov2_cv10/convergence/fgsm/triplet2/0p8_fold04.csv": "15412aba6a9917e6d8e9048ab29602396a3aeff6fe796b85bcfe3f8341b99d9d",
+      "dinov2_cv10/convergence/fgsm/triplet2/0p8_fold05.csv": "982db9f246d52b318d42f1ddeac96791b8998843fe49402f812d1f9f997d9abe",
+      "dinov2_cv10/convergence/fgsm/triplet2/0p8_fold06.csv": "686478481191ad30ce06caee58f5454a3765815d7912ca2136be7d57dea786e3",
+      "dinov2_cv10/convergence/fgsm/triplet2/0p8_fold07.csv": "3d74ddc0e2d8b853b983c50d347ede361b026d6939609c459f4a3883fbc1529d",
+      "dinov2_cv10/convergence/fgsm/triplet2/0p8_fold08.csv": "74c7b718c120a5d2b07d4a20e78b7b5b1dd4e88ac68b705f1b51ed468c6fbf95",
+      "dinov2_cv10/convergence/fgsm/triplet2/0p8_fold09.csv": "48d4aa4e2e0f50077a666ed963ab30bb44e585bc8ea612d8deff6321a6dcc217",
+      "dinov2_cv10/convergence/fgsm/triplet2/0p8_fold10.csv": "348ad81ebd00b9dc530cad91495c735f0f16f5cb7299494be891ce6b8edb90c1"
+    },
+    "status": "match"
+  },
+  "dinov2s_AF_0p0": {
+    "metrics": {
+      "valid": {
+        "mcc": 0.5795715105591684,
+        "auc": 0.810548172757475,
+        "confusion": [
+          [
+            197,
+            18
+          ],
+          [
+            7,
+            21
+          ]
+        ],
+        "brier": 0.0951987359712771
+      },
+      "test": {
+        "mcc": 0.30547819573453455,
+        "auc": 0.7656146179401994,
+        "confusion": [
+          [
+            186,
+            29
+          ],
+          [
+            14,
+            14
+          ]
+        ],
+        "brier": 0.14508132532639048
+      }
+    },
+    "values": [
+      0.5795715105591684,
+      0.810548172757475,
+      0.30547819573453455,
+      0.7656146179401994
+    ],
+    "expected": [
+      0.5796,
+      0.8105,
+      0.3055,
+      0.7656
+    ],
+    "max_delta": 4.817275747504013e-05,
+    "sha256": {
+      "dinov2_cv10/convergence/arcface2/AF/0p0_fold01.csv": "6a1fe4bb9313f99ac123725fc4313b5f7088916fd07771606a48793a5640e283",
+      "dinov2_cv10/convergence/arcface2/AF/0p0_fold02.csv": "92e7eee093811fffad40e1eaf81e9ebe2258a34f24b5cfc93f7e6c4fea8c5d14",
+      "dinov2_cv10/convergence/arcface2/AF/0p0_fold03.csv": "ea849aeb38fa09c185b2b334f7d7209fda9d5faca105d44087c93c6a14961df0",
+      "dinov2_cv10/convergence/arcface2/AF/0p0_fold04.csv": "0a0d733370a6dbe45fa2ab28e1285333e269b019767a335aafb459f2821c2d7c",
+      "dinov2_cv10/convergence/arcface2/AF/0p0_fold05.csv": "b6655eac14bd860820112a0fa5ae48e9f176fecf700e08991c8e3467d717acdb",
+      "dinov2_cv10/convergence/arcface2/AF/0p0_fold06.csv": "ab2a7c31631e848b9968aadd5843d5054af6c5d688d69c16bcde27978cf724af",
+      "dinov2_cv10/convergence/arcface2/AF/0p0_fold07.csv": "be3738a59b91c35293609ea1d6ad2b9587fcaa2ed4c57d907adc139c481b7e70",
+      "dinov2_cv10/convergence/arcface2/AF/0p0_fold08.csv": "38e99657bed0328fcf6995d035e46bac5493ae39c8d2da928639193518f56c11",
+      "dinov2_cv10/convergence/arcface2/AF/0p0_fold09.csv": "ecf575a5a1a3efd370bef6b562605b759a7a44dd35aedd47900e5ab3340c8fc5",
+      "dinov2_cv10/convergence/arcface2/AF/0p0_fold10.csv": "754f13f9a463bd84a440fe6df33024ed53be4a7bf8e61c8064bc9e870ee6e0e1"
+    },
+    "status": "match"
+  },
+  "dinov2s_AF_0p8": {
+    "metrics": {
+      "valid": {
+        "mcc": 0.557906298795938,
+        "auc": 0.910797342192691,
+        "confusion": [
+          [
+            192,
+            23
+          ],
+          [
+            6,
+            22
+          ]
+        ],
+        "brier": 0.07807494722076111
+      },
+      "test": {
+        "mcc": 0.5165165811433631,
+        "auc": 0.8679401993355482,
+        "confusion": [
+          [
+            190,
+            25
+          ],
+          [
+            7,
+            21
+          ]
+        ],
+        "brier": 0.09319508500283648
+      }
+    },
+    "values": [
+      0.557906298795938,
+      0.910797342192691,
+      0.5165165811433631,
+      0.8679401993355482
+    ],
+    "expected": [
+      0.5579,
+      0.9108,
+      0.5165,
+      0.8679
+    ],
+    "max_delta": 4.019933554821886e-05,
+    "sha256": {
+      "dinov2_cv10/convergence/arcface2/AF/0p8_fold01.csv": "85ae14f17d628f09170463736ee9fe43a6b4fc6f72290ce4bf498c7d5133eed7",
+      "dinov2_cv10/convergence/arcface2/AF/0p8_fold02.csv": "5ed8b3422cac8e19ecd15ee09814dcf8c83bc964159de374cc3668daa4257608",
+      "dinov2_cv10/convergence/arcface2/AF/0p8_fold03.csv": "a76196a16ef95bf5cec19584bc8a1a710911309e1594cb60f8ae9f9ac71f87ed",
+      "dinov2_cv10/convergence/arcface2/AF/0p8_fold04.csv": "1f390fc14c16391b5069bc33a7928fe096640891feb67e4cede683a21b70fddc",
+      "dinov2_cv10/convergence/arcface2/AF/0p8_fold05.csv": "19b95a903243382547f7fddc181e7c046edb07f1b8db37bce2dd2ccfbabdddf9",
+      "dinov2_cv10/convergence/arcface2/AF/0p8_fold06.csv": "14b0bdb78b7bf5a4ed6c11cc16f71781af7514308b350dff8f8b2f04efaf391c",
+      "dinov2_cv10/convergence/arcface2/AF/0p8_fold07.csv": "a0e11ba1277c6febe1dc9ab23b5f42cd577d812626d29ed4b4043ada9ac0a48e",
+      "dinov2_cv10/convergence/arcface2/AF/0p8_fold08.csv": "eb6c44c9deee67626068ef1510476ba56022b403dd2e346ee5423fe6772948cd",
+      "dinov2_cv10/convergence/arcface2/AF/0p8_fold09.csv": "8e627a538b4e7eb9af80d40fde36d6e6045e277dfc619566d564eb608c27c3af",
+      "dinov2_cv10/convergence/arcface2/AF/0p8_fold10.csv": "7d088cae0a38b67fe1fefc579091b4a800d18ea38c2f3e64d1519f0e2107f756"
+    },
+    "status": "match"
+  },
+  "dinov2s_AF_FGSM_0p0": {
+    "metrics": {
+      "valid": {
+        "mcc": 0.16715322113422812,
+        "auc": 0.6619601328903655,
+        "confusion": [
+          [
+            102,
+            113
+          ],
+          [
+            6,
+            22
+          ]
+        ],
+        "brier": 0.20654056520635483
+      },
+      "test": {
+        "mcc": 0.08062366525266804,
+        "auc": 0.6337209302325582,
+        "confusion": [
+          [
+            96,
+            119
+          ],
+          [
+            9,
+            19
+          ]
+        ],
+        "brier": 0.20383374886404249
+      }
+    },
+    "values": [
+      0.16715322113422812,
+      0.6619601328903655,
+      0.08062366525266804,
+      0.6337209302325582
+    ],
+    "expected": [
+      0.1671,
+      0.662,
+      0.0806,
+      0.6337
+    ],
+    "max_delta": 5.32211342281208e-05,
+    "sha256": {
+      "dinov2_cv10/convergence/arcface2/AF_FGSM/0p0_fold01.csv": "34ae4764b0e7a7a98479e7d8b44dca97d3781bfb1d3067c94c8c00495082c6f8",
+      "dinov2_cv10/convergence/arcface2/AF_FGSM/0p0_fold02.csv": "5751eebcc28632ead30ae923a43803c8d63f3568d63e29bc153a48f89f319b2c",
+      "dinov2_cv10/convergence/arcface2/AF_FGSM/0p0_fold03.csv": "6463dbc4d10c5920b7302e9e0b2f0f7544130fa6f9de388560575766c2a1e2ec",
+      "dinov2_cv10/convergence/arcface2/AF_FGSM/0p0_fold04.csv": "3bad9cd2108e557df766770fff0f4d22b7311a326ae2b8f320a30c0d88606334",
+      "dinov2_cv10/convergence/arcface2/AF_FGSM/0p0_fold05.csv": "085d723b3ef504aeda85170f34a200f93c81fb2bd87a2561d4ab1710861f1d98",
+      "dinov2_cv10/convergence/arcface2/AF_FGSM/0p0_fold06.csv": "cf77ba92ea51d6baa0aef50a5a4b3a6e9fca5af5776a24c20fddeddf5bcf12b7",
+      "dinov2_cv10/convergence/arcface2/AF_FGSM/0p0_fold07.csv": "d7ea9675408f3a9ef5294388092a67955e2268a10414f8d0d88373accf1ef9df",
+      "dinov2_cv10/convergence/arcface2/AF_FGSM/0p0_fold08.csv": "e6d8cb3406d388b43fd8d2b3ab2ebaeda4f2a55375cf93f866c8779d7ac2edd3",
+      "dinov2_cv10/convergence/arcface2/AF_FGSM/0p0_fold09.csv": "4877c68b1e5afd6ea2372dd5585264cecd05546fd6a469f27a9c6b5ac08ffd55",
+      "dinov2_cv10/convergence/arcface2/AF_FGSM/0p0_fold10.csv": "6df3aa2589ae87797ad110ed35761c437d41e6af7ff118ad04cacc12bff52b39"
+    },
+    "status": "match"
+  },
+  "dinov2s_AF_FGSM_0p8": {
+    "metrics": {
+      "valid": {
+        "mcc": 0.21578599631652223,
+        "auc": 0.6777408637873754,
+        "confusion": [
+          [
+            64,
+            151
+          ],
+          [
+            0,
+            28
+          ]
+        ],
+        "brier": 0.24680142247798972
+      },
+      "test": {
+        "mcc": 0.10566931653394465,
+        "auc": 0.6584717607973422,
+        "confusion": [
+          [
+            53,
+            162
+          ],
+          [
+            3,
+            25
+          ]
+        ],
+        "brier": 0.2476611123735668
+      }
+    },
+    "values": [
+      0.21578599631652223,
+      0.6777408637873754,
+      0.10566931653394465,
+      0.6584717607973422
+    ],
+    "expected": [
+      0.2158,
+      0.6777,
+      0.1057,
+      0.6585
+    ],
+    "max_delta": 4.0863787375444716e-05,
+    "sha256": {
+      "dinov2_cv10/convergence/arcface2/AF_FGSM/0p8_fold01.csv": "a8bb4e24c671bc0892aa663311509becbea030eaf5e4fc75f621585087909c84",
+      "dinov2_cv10/convergence/arcface2/AF_FGSM/0p8_fold02.csv": "4f81c9350f81e326a966259584daad424713bc708d0607b79c5a4e1b28d5fab6",
+      "dinov2_cv10/convergence/arcface2/AF_FGSM/0p8_fold03.csv": "87440873662a15dd34b22fda6fe1f2e7e0cce035f1bbd1cb7374432f9b0f813b",
+      "dinov2_cv10/convergence/arcface2/AF_FGSM/0p8_fold04.csv": "0765c61a93ed5f66307279a739b6b097bea73b0defa00ebbaae7e97455db2f36",
+      "dinov2_cv10/convergence/arcface2/AF_FGSM/0p8_fold05.csv": "fd91b4066621a033d5303fc4d90f7b42fb8403d1c691f317ed6e9a47be604434",
+      "dinov2_cv10/convergence/arcface2/AF_FGSM/0p8_fold06.csv": "71e93c5237922c06b53fdfbce12c54a0df02b94cb30af652a7526aac6c1ad597",
+      "dinov2_cv10/convergence/arcface2/AF_FGSM/0p8_fold07.csv": "f3a3c29949521ada3a04476f565d2608bf6c4d780a94473cbeae71a3abc93e04",
+      "dinov2_cv10/convergence/arcface2/AF_FGSM/0p8_fold08.csv": "b85b3b21a32e60c677d09dc273486e36e48b139ebebd42370d8c2a5ca4da2e50",
+      "dinov2_cv10/convergence/arcface2/AF_FGSM/0p8_fold09.csv": "44a9c59eb58fbea6465ef40edb82ae6a97b0388cc83732b5a03d1fa1e4a65100",
+      "dinov2_cv10/convergence/arcface2/AF_FGSM/0p8_fold10.csv": "18d667e88f286977d403eee06d83b42331d37d24d1f68f9b0f9dbdc59097496a"
+    },
+    "status": "match"
+  },
+  "dinov2s_AF_IT_0p0": {
+    "metrics": {
+      "valid": {
+        "mcc": 0.5827600660793658,
+        "auc": 0.8428571428571429,
+        "confusion": [
+          [
+            204,
+            11
+          ],
+          [
+            10,
+            18
+          ]
+        ],
+        "brier": 0.07760866054620469
+      },
+      "test": {
+        "mcc": 0.40256246438456184,
+        "auc": 0.7616279069767442,
+        "confusion": [
+          [
+            195,
+            20
+          ],
+          [
+            13,
+            15
+          ]
+        ],
+        "brier": 0.11722082933990806
+      }
+    },
+    "values": [
+      0.5827600660793658,
+      0.8428571428571429,
+      0.40256246438456184,
+      0.7616279069767442
+    ],
+    "expected": [
+      0.5828,
+      0.8429,
+      0.4026,
+      0.7616
+    ],
+    "max_delta": 4.285714285712228e-05,
+    "sha256": {
+      "dinov2_cv10/convergence/arcface2/AF_IT/0p0_fold01.csv": "9a2f5ff4d24333e196d1834f89aa4904857ebe23d2c810df68e47f944b4f2b08",
+      "dinov2_cv10/convergence/arcface2/AF_IT/0p0_fold02.csv": "14462b4b224f8fc9004bd995da6eb18629e90a924ac772758b7f9d3f48408cac",
+      "dinov2_cv10/convergence/arcface2/AF_IT/0p0_fold03.csv": "86e50c9d9f2c966771033bf13a8e284ae29c54ccd85553d32d19cd6ba9a4f7b0",
+      "dinov2_cv10/convergence/arcface2/AF_IT/0p0_fold04.csv": "ff789d18ec0633d40f4a74426a81f418e4b2ff53f92e0ccc1606f05e2cf7b842",
+      "dinov2_cv10/convergence/arcface2/AF_IT/0p0_fold05.csv": "0f31858f972bfcfdbdb13e7b1e13e21a4527f1f4a6da209c34fc39e2292d900e",
+      "dinov2_cv10/convergence/arcface2/AF_IT/0p0_fold06.csv": "d688ca46b017f485c43bfd540563e0b54a742435c51877122624ca6c6bd7252f",
+      "dinov2_cv10/convergence/arcface2/AF_IT/0p0_fold07.csv": "7b9eafa844276c843fa19a5a049ea889bdaa3429d818678e8fcae911605b50bf",
+      "dinov2_cv10/convergence/arcface2/AF_IT/0p0_fold08.csv": "97786140ef53755c9eb19ea0bf84d0d4a537c0b1527861340c1053cc0e581f4d",
+      "dinov2_cv10/convergence/arcface2/AF_IT/0p0_fold09.csv": "63972582181eedb3d28a296a568c1fc0b01ae84c6f71612620b464e74877c41d",
+      "dinov2_cv10/convergence/arcface2/AF_IT/0p0_fold10.csv": "76aa974db9b8f6ada6dff8ae4c77647cf9e5f8200ee9db28336bdc23b2110dc9"
+    },
+    "status": "match"
+  },
+  "dinov2s_AF_IT_0p8": {
+    "metrics": {
+      "valid": {
+        "mcc": 0.3986983447566993,
+        "auc": 0.8750830564784053,
+        "confusion": [
+          [
+            172,
+            43
+          ],
+          [
+            7,
+            21
+          ]
+        ],
+        "brier": 0.1011492664986314
+      },
+      "test": {
+        "mcc": 0.32053692583561044,
+        "auc": 0.8244186046511628,
+        "confusion": [
+          [
+            166,
+            49
+          ],
+          [
+            9,
+            19
+          ]
+        ],
+        "brier": 0.12731386566182476
+      }
+    },
+    "values": [
+      0.3986983447566993,
+      0.8750830564784053,
+      0.32053692583561044,
+      0.8244186046511628
+    ],
+    "expected": [
+      0.3987,
+      0.8751,
+      0.3205,
+      0.8244
+    ],
+    "max_delta": 3.6925835610435165e-05,
+    "sha256": {
+      "dinov2_cv10/convergence/arcface2/AF_IT/0p8_fold01.csv": "da8b097d64a19faa6b18765358c978e29ef7396027b8eaf633781c72b5c4bcd9",
+      "dinov2_cv10/convergence/arcface2/AF_IT/0p8_fold02.csv": "2326e6e78f6f1c6aa148542ff8530bca5c2d3b646ba8161fe26346acca952179",
+      "dinov2_cv10/convergence/arcface2/AF_IT/0p8_fold03.csv": "c78ac2e81850e1126038f3c00defbf5960470c24263538eaa1650837f1f9545e",
+      "dinov2_cv10/convergence/arcface2/AF_IT/0p8_fold04.csv": "9e739056d9b3436578f18f80020b50ec387d81dc609fd4456bf793a92ffd1ab5",
+      "dinov2_cv10/convergence/arcface2/AF_IT/0p8_fold05.csv": "88f674cb045776b77e51214a074f1e575e595a2a9594dd3dea880a1f9f068b8c",
+      "dinov2_cv10/convergence/arcface2/AF_IT/0p8_fold06.csv": "0ef555b85d39c62d77956357046aa07d5d614ec8a1312dbc54472d28f10ddd56",
+      "dinov2_cv10/convergence/arcface2/AF_IT/0p8_fold07.csv": "0ec16272a4b1aedca7bf430e55a298e3167a7e181a9012ab39584d7a777e2960",
+      "dinov2_cv10/convergence/arcface2/AF_IT/0p8_fold08.csv": "3b61f625558deecd0eaf2848787291583821a7bca48758e37640ffc8a42bd897",
+      "dinov2_cv10/convergence/arcface2/AF_IT/0p8_fold09.csv": "45628812c1ebf9f2b9325653f78bcff497aedf0040ad0aa5dcea68aa4b2407ed",
+      "dinov2_cv10/convergence/arcface2/AF_IT/0p8_fold10.csv": "0de2e8afcbb989eb6dee3e1e14d85414a1b821780c92dfd5bb1953dcf7fbe9c5"
+    },
+    "status": "match"
+  },
+  "dinov2s_AF_IT_FGSM_0p0": {
+    "metrics": {
+      "valid": {
+        "mcc": 0.11560919625154445,
+        "auc": 0.5804817275747508,
+        "confusion": [
+          [
+            92,
+            123
+          ],
+          [
+            7,
+            21
+          ]
+        ],
+        "brier": 0.2175699958627898
+      },
+      "test": {
+        "mcc": -0.03562254051344597,
+        "auc": 0.49385382059800664,
+        "confusion": [
+          [
+            88,
+            127
+          ],
+          [
+            13,
+            15
+          ]
+        ],
+        "brier": 0.21954284891837264
+      }
+    },
+    "values": [
+      0.11560919625154445,
+      0.5804817275747508,
+      -0.03562254051344597,
+      0.49385382059800664
+    ],
+    "expected": [
+      0.1156,
+      0.5805,
+      -0.0356,
+      0.4939
+    ],
+    "max_delta": 4.617940199336257e-05,
+    "sha256": {
+      "dinov2_cv10/convergence/arcface2/AF_IT_FGSM/0p0_fold01.csv": "1782fe3c218ff12219cc7adc3f55bc4d59ecd9562f81a75c6d04c363cea09232",
+      "dinov2_cv10/convergence/arcface2/AF_IT_FGSM/0p0_fold02.csv": "866e92e26c8d4a84dd74d194b2efe011b980ea30c8444a018dd8b4c3702434c4",
+      "dinov2_cv10/convergence/arcface2/AF_IT_FGSM/0p0_fold03.csv": "6977df60ff9ebc9a7252aaafeba6542a675e7fdbb12fe29e3dd0ef79544c6434",
+      "dinov2_cv10/convergence/arcface2/AF_IT_FGSM/0p0_fold04.csv": "1ca54a48273451639c857c0b87f64f959d98fc128c4c75e49c3dd259a44cee93",
+      "dinov2_cv10/convergence/arcface2/AF_IT_FGSM/0p0_fold05.csv": "40565b7ab92c02da98a1129ab0cfda69e467c489db6ef5ce7397c36cce44dee5",
+      "dinov2_cv10/convergence/arcface2/AF_IT_FGSM/0p0_fold06.csv": "a71f48b9864c7918c4130ad12524fa92e8e79dbc2d32a29c9032473bea42b369",
+      "dinov2_cv10/convergence/arcface2/AF_IT_FGSM/0p0_fold07.csv": "5731b4f7e8aa5732a118636e96a4c19abab8d218dc637046d63785c540ee73e1",
+      "dinov2_cv10/convergence/arcface2/AF_IT_FGSM/0p0_fold08.csv": "c4197445d55c5b5bb64ef28046a27dad62f0dd019c2c2d7fdcec94491b61e855",
+      "dinov2_cv10/convergence/arcface2/AF_IT_FGSM/0p0_fold09.csv": "001e5283ec8b88cab64b74484b818ece574dae2943285e89499ae69fcbaa3655",
+      "dinov2_cv10/convergence/arcface2/AF_IT_FGSM/0p0_fold10.csv": "bc727c916c8b35a9a3ae8d30b76e99d293ae34ef0f58b97b54c69f5841e964d3"
+    },
+    "status": "match"
+  },
+  "dinov2s_AF_IT_FGSM_0p8": {
+    "metrics": {
+      "valid": {
+        "mcc": 0.17054045722674652,
+        "auc": 0.6387043189368771,
+        "confusion": [
+          [
+            77,
+            138
+          ],
+          [
+            3,
+            25
+          ]
+        ],
+        "brier": 0.24007549364609557
+      },
+      "test": {
+        "mcc": 0.07249206138792468,
+        "auc": 0.5923588039867109,
+        "confusion": [
+          [
+            60,
+            155
+          ],
+          [
+            5,
+            23
+          ]
+        ],
+        "brier": 0.23643631579554422
+      }
+    },
+    "values": [
+      0.17054045722674652,
+      0.6387043189368771,
+      0.07249206138792468,
+      0.5923588039867109
+    ],
+    "expected": [
+      0.1705,
+      0.6387,
+      0.0725,
+      0.5924
+    ],
+    "max_delta": 4.1196013289113154e-05,
+    "sha256": {
+      "dinov2_cv10/convergence/arcface2/AF_IT_FGSM/0p8_fold01.csv": "05a0764f1acde7ba35fc340d756a108db04e14de3186cb6cf338cfc1a6779c2f",
+      "dinov2_cv10/convergence/arcface2/AF_IT_FGSM/0p8_fold02.csv": "e709d48ac69669931a3a1da782be3439058b83387e95aac13244dd11e047fe24",
+      "dinov2_cv10/convergence/arcface2/AF_IT_FGSM/0p8_fold03.csv": "d0f7f17a7c1e792da78c30d41f8f6ddf498f61354f267d878f6369bd25e89407",
+      "dinov2_cv10/convergence/arcface2/AF_IT_FGSM/0p8_fold04.csv": "c618d7ff2a33702b75e194395a4b85c6cf9647bffc18d27477d4f903d7fdf4c4",
+      "dinov2_cv10/convergence/arcface2/AF_IT_FGSM/0p8_fold05.csv": "1feaeccc14d56948bbc7b7e94aa3c870f7904e1e48a101035b87856d8e6fc069",
+      "dinov2_cv10/convergence/arcface2/AF_IT_FGSM/0p8_fold06.csv": "4904f9be7e313e5dff4e81881a51fba331d49e369994ed7435457cc2f72f2565",
+      "dinov2_cv10/convergence/arcface2/AF_IT_FGSM/0p8_fold07.csv": "64447d0fa49e5dd9617d06b474ef00467d45fa0ca1d98343bfe5b1677dde4496",
+      "dinov2_cv10/convergence/arcface2/AF_IT_FGSM/0p8_fold08.csv": "55ab7867ee0bfbfa4345cf512b232ea97555ffce5a0aac8031e50940f9d75230",
+      "dinov2_cv10/convergence/arcface2/AF_IT_FGSM/0p8_fold09.csv": "5b971e3fb7a64ebc87fd3722f0c86c6b905c572ab947af8236ae82818d17db4f",
+      "dinov2_cv10/convergence/arcface2/AF_IT_FGSM/0p8_fold10.csv": "b8d963336a98841d488e5099699c0c4f03fb04bfcfc7c3e39693b302d2ac1236"
+    },
+    "status": "match"
+  },
+  "resnet18_CE_0p0": {
+    "metrics": {
+      "valid": {
+        "mcc": 0.5502176423208396,
+        "auc": 0.9309800664451827,
+        "confusion": [
+          [
+            174,
+            41
+          ],
+          [
+            1,
+            27
+          ]
+        ],
+        "brier": 0.14899400763550016
+      },
+      "test": {
+        "mcc": 0.4996982828083169,
+        "auc": 0.9184385382059801,
+        "confusion": [
+          [
+            169,
+            46
+          ],
+          [
+            2,
+            26
+          ]
+        ],
+        "brier": 0.16016993446474379
+      }
+    },
+    "values": [
+      0.5502176423208396,
+      0.9309800664451827,
+      0.4996982828083169,
+      0.9184385382059801
+    ],
+    "expected": [
+      0.5502,
+      0.931,
+      0.4997,
+      0.9184
+    ],
+    "max_delta": 3.8538205980098716e-05,
+    "sha256": {
+      "paper_outputs/otitenet_resnet18_ce224_baseline_20261127/binary/0p0/pooled_valid_predictions.csv": "efc2d5815086cc194f0aa3b346a66ab798dd2643b7ef743a2a2a4eb12c24d182",
+      "paper_outputs/otitenet_resnet18_ce224_baseline_20261127/binary/0p0/pooled_test_predictions.csv": "de5c1d4082bd6f81e9b625bb8fec2613725068e62fff4933c3a8ba243f437fc4"
+    },
+    "status": "match"
+  },
+  "resnet18_CE_0p8": {
+    "metrics": {
+      "valid": {
+        "mcc": 0.81232804762718,
+        "auc": 0.9635382059800665,
+        "confusion": [
+          [
+            208,
+            7
+          ],
+          [
+            3,
+            25
+          ]
+        ],
+        "brier": 0.04770246761573001
+      },
+      "test": {
+        "mcc": 0.5493882487679743,
+        "auc": 0.9082225913621262,
+        "confusion": [
+          [
+            199,
+            16
+          ],
+          [
+            9,
+            19
+          ]
+        ],
+        "brier": 0.07696439629597963
+      }
+    },
+    "values": [
+      0.81232804762718,
+      0.9635382059800665,
+      0.5493882487679743,
+      0.9082225913621262
+    ],
+    "expected": [
+      0.8123,
+      0.9635,
+      0.5494,
+      0.9082
+    ],
+    "max_delta": 3.820598006643028e-05,
+    "sha256": {
+      "paper_outputs/otitenet_resnet18_ce224_baseline_20261127/binary/0p8/pooled_valid_predictions.csv": "42a75502ea47916bb0757a96834bba505fef57e6655bfb145f328be6983c3869",
+      "paper_outputs/otitenet_resnet18_ce224_baseline_20261127/binary/0p8/pooled_test_predictions.csv": "3b4d83e4109e3de58044b6c183665217ed9559d12e91a27fcc45baadd1be71fc"
+    },
+    "status": "match"
+  },
+  "resnet18_CE_FGSM_0p0": {
+    "metrics": {
+      "valid": {
+        "mcc": 0.5676419661722152,
+        "auc": 0.9329734219269104,
+        "confusion": [
+          [
+            184,
+            31
+          ],
+          [
+            3,
+            25
+          ]
+        ],
+        "brier": 0.13620878926568514
+      },
+      "test": {
+        "mcc": 0.4808019880500388,
+        "auc": 0.8475083056478405,
+        "confusion": [
+          [
+            178,
+            37
+          ],
+          [
+            5,
+            23
+          ]
+        ],
+        "brier": 0.1567812787148611
+      }
+    },
+    "values": [
+      0.5676419661722152,
+      0.9329734219269104,
+      0.4808019880500388,
+      0.8475083056478405
+    ],
+    "expected": [
+      0.5676,
+      0.933,
+      0.4808,
+      0.8475
+    ],
+    "max_delta": 4.1966172215190944e-05,
+    "sha256": {
+      "paper_outputs/otitenet_resnet18_ce224_factorial_20261130/CE_FGSM/binary/0p0/pooled_valid_predictions.csv": "014ce4a0cbbc639d7b16afed6ba1259fc9e525f72a1df1af97679d5aa8957331",
+      "paper_outputs/otitenet_resnet18_ce224_factorial_20261130/CE_FGSM/binary/0p0/pooled_test_predictions.csv": "73ced0723d8e4022fb477a110620c5e19e8d920eea1c4afa5e2b688e388f5e06"
+    },
+    "status": "match"
+  },
+  "resnet18_CE_FGSM_0p8": {
+    "metrics": {
+      "valid": {
+        "mcc": 0.769626925343093,
+        "auc": 0.9521594684385382,
+        "confusion": [
+          [
+            205,
+            10
+          ],
+          [
+            3,
+            25
+          ]
+        ],
+        "brier": 0.07669974549435253
+      },
+      "test": {
+        "mcc": 0.43912187000481495,
+        "auc": 0.8811461794019934,
+        "confusion": [
+          [
+            193,
+            22
+          ],
+          [
+            11,
+            17
+          ]
+        ],
+        "brier": 0.0983825357824122
+      }
+    },
+    "values": [
+      0.769626925343093,
+      0.9521594684385382,
+      0.43912187000481495,
+      0.8811461794019934
+    ],
+    "expected": [
+      0.7696,
+      0.9522,
+      0.4391,
+      0.8811
+    ],
+    "max_delta": 4.617940199336257e-05,
+    "sha256": {
+      "paper_outputs/otitenet_resnet18_ce224_factorial_20261130/CE_FGSM/binary/0p8/pooled_valid_predictions.csv": "be30ae75965d934053df0d3e6f0b4f312644119a9d17b7b2f0f6dda2010a8cf4",
+      "paper_outputs/otitenet_resnet18_ce224_factorial_20261130/CE_FGSM/binary/0p8/pooled_test_predictions.csv": "2d9592105827f804625b1565d0300ab9170558bbb2bbfa6cb0e227c1ceb23484"
+    },
+    "status": "match"
+  },
+  "resnet18_CE_IT_0p0": {
+    "metrics": {
+      "valid": {
+        "mcc": 0.5704680533579125,
+        "auc": 0.9214285714285714,
+        "confusion": [
+          [
+            181,
+            34
+          ],
+          [
+            2,
+            26
+          ]
+        ],
+        "brier": 0.1273421537517223
+      },
+      "test": {
+        "mcc": 0.4695310334311394,
+        "auc": 0.8598837209302326,
+        "confusion": [
+          [
+            172,
+            43
+          ],
+          [
+            4,
+            24
+          ]
+        ],
+        "brier": 0.15640247068221255
+      }
+    },
+    "values": [
+      0.5704680533579125,
+      0.9214285714285714,
+      0.4695310334311394,
+      0.8598837209302326
+    ],
+    "expected": [
+      0.5705,
+      0.9214,
+      0.4695,
+      0.8599
+    ],
+    "max_delta": 3.19466420874992e-05,
+    "sha256": {
+      "paper_outputs/otitenet_resnet18_ce224_factorial_20261130/CE_IT/binary/0p0/pooled_valid_predictions.csv": "b5af609a0681c789e76dc42a8fa324e01c046463b360cbc9bca4da8beaa11b77",
+      "paper_outputs/otitenet_resnet18_ce224_factorial_20261130/CE_IT/binary/0p0/pooled_test_predictions.csv": "b2172d566e215f87bde97cecffe17623f9a659743e8513802e9973274c8e268b"
+    },
+    "status": "match"
+  },
+  "resnet18_CE_IT_0p8": {
+    "metrics": {
+      "valid": {
+        "mcc": 0.7832736354322111,
+        "auc": 0.9548172757475083,
+        "confusion": [
+          [
+            206,
+            9
+          ],
+          [
+            3,
+            25
+          ]
+        ],
+        "brier": 0.05238386759722131
+      },
+      "test": {
+        "mcc": 0.600401065868082,
+        "auc": 0.912126245847176,
+        "confusion": [
+          [
+            199,
+            16
+          ],
+          [
+            7,
+            21
+          ]
+        ],
+        "brier": 0.08133747644201901
+      }
+    },
+    "values": [
+      0.7832736354322111,
+      0.9548172757475083,
+      0.600401065868082,
+      0.912126245847176
+    ],
+    "expected": [
+      0.7833,
+      0.9548,
+      0.6004,
+      0.9121
+    ],
+    "max_delta": 2.636456778892793e-05,
+    "sha256": {
+      "paper_outputs/otitenet_resnet18_ce224_factorial_20261130/CE_IT/binary/0p8/pooled_valid_predictions.csv": "5f406ba8278e111e6111ed1cff3db4d61a67e552c589ccf556c218936e57c118",
+      "paper_outputs/otitenet_resnet18_ce224_factorial_20261130/CE_IT/binary/0p8/pooled_test_predictions.csv": "1a906b45462b99a986ea61687c4f6be898360a72030b242c7225467fd660df24"
+    },
+    "status": "match"
+  },
+  "resnet18_CE_IT_FGSM_0p0": {
+    "metrics": {
+      "valid": {
+        "mcc": 0.6099942813304187,
+        "auc": 0.9527408637873754,
+        "confusion": [
+          [
+            180,
+            35
+          ],
+          [
+            0,
+            28
+          ]
+        ],
+        "brier": 0.12506303528181797
+      },
+      "test": {
+        "mcc": 0.43825394480943203,
+        "auc": 0.8937707641196013,
+        "confusion": [
+          [
+            166,
+            49
+          ],
+          [
+            4,
+            24
+          ]
+        ],
+        "brier": 0.15515762438845382
+      }
+    },
+    "values": [
+      0.6099942813304187,
+      0.9527408637873754,
+      0.43825394480943203,
+      0.8937707641196013
+    ],
+    "expected": [
+      0.61,
+      0.9527,
+      0.4383,
+      0.8938
+    ],
+    "max_delta": 4.605519056799512e-05,
+    "sha256": {
+      "paper_outputs/otitenet_resnet18_ce224_factorial_20261130/CE_IT_FGSM/binary/0p0/pooled_valid_predictions.csv": "2d9cd08eb15a914571734a2bad43afb0cf1f9c1815cf01db873e4c3d319655bd",
+      "paper_outputs/otitenet_resnet18_ce224_factorial_20261130/CE_IT_FGSM/binary/0p0/pooled_test_predictions.csv": "120a313abd58e887e383714683736e9f0d0e6e056ec89aead1f6ebffc90cf7b1"
+    },
+    "status": "match"
+  },
+  "resnet18_CE_IT_FGSM_0p8": {
+    "metrics": {
+      "valid": {
+        "mcc": 0.7438950014529788,
+        "auc": 0.9324750830564784,
+        "confusion": [
+          [
+            203,
+            12
+          ],
+          [
+            3,
+            25
+          ]
+        ],
+        "brier": 0.07102725767292872
+      },
+      "test": {
+        "mcc": 0.6146839206977568,
+        "auc": 0.9432724252491694,
+        "confusion": [
+          [
+            198,
+            17
+          ],
+          [
+            6,
+            22
+          ]
+        ],
+        "brier": 0.07678024975563574
+      }
+    },
+    "values": [
+      0.7438950014529788,
+      0.9324750830564784,
+      0.6146839206977568,
+      0.9432724252491694
+    ],
+    "expected": [
+      0.7439,
+      0.9325,
+      0.6147,
+      0.9433
+    ],
+    "max_delta": 2.7574750830594574e-05,
+    "sha256": {
+      "paper_outputs/otitenet_resnet18_ce224_factorial_20261130/CE_IT_FGSM/binary/0p8/pooled_valid_predictions.csv": "e6b8c24016a8fda7f2bd6708bbb8ed8fcf1b9ab3afefaffcec512ed7e4475fdd",
+      "paper_outputs/otitenet_resnet18_ce224_factorial_20261130/CE_IT_FGSM/binary/0p8/pooled_test_predictions.csv": "8cf5f6f141ad659daf58fcc4c87ae915da3bee96fe6e1ff990897dca4602a8fc"
+    },
+    "status": "match"
+  },
+  "resnet18_AF_0p0": {
+    "metrics": {
+      "valid": {
+        "mcc": 0.7321915025712447,
+        "auc": 0.9505813953488372,
+        "confusion": [
+          [
+            200,
+            15
+          ],
+          [
+            2,
+            26
+          ]
+        ],
+        "brier": 0.08074937712803273
+      },
+      "test": {
+        "mcc": 0.47590306621374345,
+        "auc": 0.8725913621262459,
+        "confusion": [
+          [
+            188,
+            27
+          ],
+          [
+            8,
+            20
+          ]
+        ],
+        "brier": 0.12090071833819284
+      }
+    },
+    "values": [
+      0.7321915025712447,
+      0.9505813953488372,
+      0.47590306621374345,
+      0.8725913621262459
+    ],
+    "expected": [
+      0.7322,
+      0.9506,
+      0.4759,
+      0.8726
+    ],
+    "max_delta": 1.8604651162767993e-05,
+    "sha256": {
+      "paper_outputs/otitenet_arcface224_factorial_20261126/AF/binary/0p0/pooled_valid_predictions.csv": "55d25e40bc6cafc7c6421f1412cb8094540ec59f140fa5c3b88af861dafb658b",
+      "paper_outputs/otitenet_arcface224_factorial_20261126/AF/binary/0p0/pooled_test_predictions.csv": "e7ee6b02988b174db05700616dac17b90ae606f9927fa8095b5c8c3eb7bca0b7"
+    },
+    "status": "match"
+  },
+  "resnet18_AF_0p8": {
+    "metrics": {
+      "valid": {
+        "mcc": 0.8757817263670867,
+        "auc": 0.9327242524916943,
+        "confusion": [
+          [
+            213,
+            2
+          ],
+          [
+            4,
+            24
+          ]
+        ],
+        "brier": 0.035778057416665725
+      },
+      "test": {
+        "mcc": 0.5877698994977183,
+        "auc": 0.8565614617940199,
+        "confusion": [
+          [
+            208,
+            7
+          ],
+          [
+            12,
+            16
+          ]
+        ],
+        "brier": 0.0648193872885231
+      }
+    },
+    "values": [
+      0.8757817263670867,
+      0.9327242524916943,
+      0.5877698994977183,
+      0.8565614617940199
+    ],
+    "expected": [
+      0.8758,
+      0.9327,
+      0.5878,
+      0.8566
+    ],
+    "max_delta": 3.8538205980098716e-05,
+    "sha256": {
+      "paper_outputs/otitenet_arcface224_factorial_20261126/AF/binary/0p8/pooled_valid_predictions.csv": "9cded727e54b22ba5ce880509b0294f9f1e71c31a5952c1a5be2af32644990c0",
+      "paper_outputs/otitenet_arcface224_factorial_20261126/AF/binary/0p8/pooled_test_predictions.csv": "1fe9eb45fc2c83c0725b27801bf9a5aa0104bbcc818e30da7164db6eac06d94b"
+    },
+    "status": "match"
+  },
+  "resnet18_AF_FGSM_0p0": {
+    "metrics": {
+      "valid": {
+        "mcc": 0.7087081034643784,
+        "auc": 0.915531561461794,
+        "confusion": [
+          [
+            200,
+            15
+          ],
+          [
+            3,
+            25
+          ]
+        ],
+        "brier": 0.09474275111761082
+      },
+      "test": {
+        "mcc": 0.5167716757776674,
+        "auc": 0.8583056478405315,
+        "confusion": [
+          [
+            193,
+            22
+          ],
+          [
+            8,
+            20
+          ]
+        ],
+        "brier": 0.11613270754684897
+      }
+    },
+    "values": [
+      0.7087081034643784,
+      0.915531561461794,
+      0.5167716757776674,
+      0.8583056478405315
+    ],
+    "expected": [
+      0.7087,
+      0.9155,
+      0.5168,
+      0.8583
+    ],
+    "max_delta": 3.156146179406072e-05,
+    "sha256": {
+      "paper_outputs/otitenet_arcface224_factorial_20261126/AF_FGSM/binary/0p0/pooled_valid_predictions.csv": "6e0fadb717c2e879878bbc6fd2d194d22dc9ae352fcf0433e55590484acdf6f5",
+      "paper_outputs/otitenet_arcface224_factorial_20261126/AF_FGSM/binary/0p0/pooled_test_predictions.csv": "b8f71fab41078a2071f1cacf7e1e14a1f63707c858562ad383ee5e0d9736a626"
+    },
+    "status": "match"
+  },
+  "resnet18_AF_FGSM_0p8": {
+    "metrics": {
+      "valid": {
+        "mcc": 0.7686916945509443,
+        "auc": 0.9049003322259136,
+        "confusion": [
+          [
+            211,
+            4
+          ],
+          [
+            7,
+            21
+          ]
+        ],
+        "brier": 0.059937245131248665
+      },
+      "test": {
+        "mcc": 0.4556847402086195,
+        "auc": 0.791860465116279,
+        "confusion": [
+          [
+            205,
+            10
+          ],
+          [
+            15,
+            13
+          ]
+        ],
+        "brier": 0.09127688661198362
+      }
+    },
+    "values": [
+      0.7686916945509443,
+      0.9049003322259136,
+      0.4556847402086195,
+      0.791860465116279
+    ],
+    "expected": [
+      0.7687,
+      0.9049,
+      0.4557,
+      0.7919
+    ],
+    "max_delta": 3.953488372099301e-05,
+    "sha256": {
+      "paper_outputs/otitenet_arcface224_factorial_20261126/AF_FGSM/binary/0p8/pooled_valid_predictions.csv": "824c3b8557d87d23efaabe1748b97b33430ce6501b6a464c65f012777e71c586",
+      "paper_outputs/otitenet_arcface224_factorial_20261126/AF_FGSM/binary/0p8/pooled_test_predictions.csv": "d04476307909e3fb9962981da6fffa07a4bc37a9b45b27c739eca1eb5d2320d8"
+    },
+    "status": "match"
+  },
+  "resnet18_AF_IT_0p0": {
+    "metrics": {
+      "valid": {
+        "mcc": 0.759870686582295,
+        "auc": 0.9098837209302325,
+        "confusion": [
+          [
+            206,
+            9
+          ],
+          [
+            4,
+            24
+          ]
+        ],
+        "brier": 0.07531033332400176
+      },
+      "test": {
+        "mcc": 0.549416588802036,
+        "auc": 0.9072259136212625,
+        "confusion": [
+          [
+            191,
+            24
+          ],
+          [
+            6,
+            22
+          ]
+        ],
+        "brier": 0.10033408802478468
+      }
+    },
+    "values": [
+      0.759870686582295,
+      0.9098837209302325,
+      0.549416588802036,
+      0.9072259136212625
+    ],
+    "expected": [
+      0.7599,
+      0.9099,
+      0.5494,
+      0.9072
+    ],
+    "max_delta": 2.9313417705068012e-05,
+    "sha256": {
+      "paper_outputs/otitenet_arcface224_factorial_20261126/AF_IT/binary/0p0/pooled_valid_predictions.csv": "0ed7fd0bb58424e054066743050804fba2b147da81252fca98cf9e4de5a9aac4",
+      "paper_outputs/otitenet_arcface224_factorial_20261126/AF_IT/binary/0p0/pooled_test_predictions.csv": "0656e0b6da98c3ac195815e9b9e4211410f575bc3ed1c30df97e9e1119635753"
+    },
+    "status": "match"
+  },
+  "resnet18_AF_IT_0p8": {
+    "metrics": {
+      "valid": {
+        "mcc": 0.8789036544850498,
+        "auc": 0.9290697674418604,
+        "confusion": [
+          [
+            212,
+            3
+          ],
+          [
+            3,
+            25
+          ]
+        ],
+        "brier": 0.04136700588627263
+      },
+      "test": {
+        "mcc": 0.5751109144481409,
+        "auc": 0.8995847176079734,
+        "confusion": [
+          [
+            199,
+            16
+          ],
+          [
+            8,
+            20
+          ]
+        ],
+        "brier": 0.07216589556033379
+      }
+    },
+    "values": [
+      0.8789036544850498,
+      0.9290697674418604,
+      0.5751109144481409,
+      0.8995847176079734
+    ],
+    "expected": [
+      0.8789,
+      0.9291,
+      0.5751,
+      0.8996
+    ],
+    "max_delta": 3.023255813960901e-05,
+    "sha256": {
+      "paper_outputs/otitenet_arcface224_factorial_20261126/AF_IT/binary/0p8/pooled_valid_predictions.csv": "d3ff1f8bccc0e93a396f032f67ca0ac37495714ee131950d6b698718834a2f6c",
+      "paper_outputs/otitenet_arcface224_factorial_20261126/AF_IT/binary/0p8/pooled_test_predictions.csv": "c6d321c78e17be4f9d4e7119eefeac5af32878a6fc1d2d5dfcde1cc8983599d4"
+    },
+    "status": "match"
+  },
+  "resnet18_AF_IT_FGSM_0p0": {
+    "metrics": {
+      "valid": {
+        "mcc": 0.8278288444488305,
+        "auc": 0.9127906976744186,
+        "confusion": [
+          [
+            209,
+            6
+          ],
+          [
+            3,
+            25
+          ]
+        ],
+        "brier": 0.05918743526217071
+      },
+      "test": {
+        "mcc": 0.47423428014340335,
+        "auc": 0.8536544850498339,
+        "confusion": [
+          [
+            194,
+            21
+          ],
+          [
+            10,
+            18
+          ]
+        ],
+        "brier": 0.10742671211145638
+      }
+    },
+    "values": [
+      0.8278288444488305,
+      0.9127906976744186,
+      0.47423428014340335,
+      0.8536544850498339
+    ],
+    "expected": [
+      0.8278,
+      0.9128,
+      0.4742,
+      0.8537
+    ],
+    "max_delta": 4.5514950166136714e-05,
+    "sha256": {
+      "paper_outputs/otitenet_fixed2pct08_resolution_ablation_20261111/direct224/binary/0p0/pooled_valid_predictions.csv": "5ca00191caf2b7bcbe7cb2e6474ba6ac9241a9a72f7d09ad3e6ee8ac94410d62",
+      "paper_outputs/otitenet_fixed2pct08_resolution_ablation_20261111/direct224/binary/0p0/pooled_test_predictions.csv": "cfe3709659c0a37af8bdc7e0ba8d3a77e64a34b9a3741fed610a43c2028e6a43"
+    },
+    "status": "match"
+  },
+  "resnet18_AF_IT_FGSM_0p8": {
+    "metrics": {
+      "valid": {
+        "mcc": 0.8278288444488305,
+        "auc": 0.9188538205980067,
+        "confusion": [
+          [
+            209,
+            6
+          ],
+          [
+            3,
+            25
+          ]
+        ],
+        "brier": 0.05140909175741627
+      },
+      "test": {
+        "mcc": 0.5074109353299725,
+        "auc": 0.8848006644518273,
+        "confusion": [
+          [
+            200,
+            15
+          ],
+          [
+            11,
+            17
+          ]
+        ],
+        "brier": 0.07605664320292971
+      }
+    },
+    "values": [
+      0.8278288444488305,
+      0.9188538205980067,
+      0.5074109353299725,
+      0.8848006644518273
+    ],
+    "expected": [
+      0.8278,
+      0.9189,
+      0.5074,
+      0.8848
+    ],
+    "max_delta": 4.617940199336257e-05,
+    "sha256": {
+      "paper_outputs/otitenet_fixed2pct08_resolution_ablation_20261111/direct224/binary/0p8/pooled_valid_predictions.csv": "a3a260af615eef8375c8ff26322f5e4f90cbcb7effd245df472443bb6e854335",
+      "paper_outputs/otitenet_fixed2pct08_resolution_ablation_20261111/direct224/binary/0p8/pooled_test_predictions.csv": "12ab3a1569fd0f8144e42b1ff0c1c41753f49316189f0dfb9ef02da8407407ad"
+    },
+    "status": "match"
+  }
+}
