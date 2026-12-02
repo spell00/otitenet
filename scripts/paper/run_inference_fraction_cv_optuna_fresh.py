@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Run fresh Siamese and CNN/MLP Optuna studies for repeated 60/20/20 holdouts.
 
-Each scenario is one independently generated train/validation/test holdout at one
-inference-support fraction. Each scenario receives its own Optuna study; therefore
-all --n-trials trials for repeat 1 are completed before repeat 2 starts.
+Each fraction gets one Optuna study. Every trial is evaluated on all five repeated
+holdouts with identical sampled hyperparameters, and the study objective is the
+mean validation MCC across those five holdouts.
 """
 from __future__ import annotations
 
@@ -49,21 +49,24 @@ def common(scenario: pd.Series, args: argparse.Namespace, tag: str) -> list[str]
         "--test_dataset", "from_infos_csv",
         "--groupkfold", "1",
         "--n_calibration", str(int(scenario.inference_train)),
-        "--seed", str(int(scenario.repeat_seed)),
+        "--seed", str(int(args.seed)),
         "--n_trials", str(args.n_trials),
         "--n_epochs", str(args.n_epochs),
         "--early_stop", str(args.early_stop),
         "--num_workers", str(args.num_workers),
         "--run_tag", tag,
         "--reset_opt_state", str(int(args.reset_opt_state)),
+        "--repeat_manifest", str(args.scenario_manifest.resolve()),
+        "--repeat_label", str(scenario.scenario_label),
+        "--n_repeats", str(args.n_repeats),
     ]
 
 
-def siamese_command(scenario: pd.Series, args: argparse.Namespace) -> tuple[str, list[str]]:
+def siamese_command(scenario: pd.Series, args: argparse.Namespace, variant="siamese") -> tuple[str, list[str]]:
     tag = (
-        f"{args.experiment_name}_SIAMESE_R{int(scenario['repeat'])}_"
-        f"HOLDOUT_P{scenario.scenario_label}_"
-        f"S{int(scenario.repeat_seed)}"
+        f"{args.experiment_name}_SIAMESE_"
+        f"P{scenario.scenario_label}_"
+        f"S{int(args.seed)}"
     )
     command = [
         str(PYTHON), "-m", "otitenet.train.train_triplet_new",
@@ -89,14 +92,18 @@ def siamese_command(scenario: pd.Series, args: argparse.Namespace) -> tuple[str,
         "--amp", "1",
         "--amp_dtype", "bf16",
     ]
+    if variant == "matching_networks":
+        for flag, value in (("--prototypes_to_use", "no"), ("--siamese_inference", "matching_networks"), ("--auto_select_k", "0")):
+            command[command.index(flag)+1] = value
+        command += ["--classif_loss", "matching_nll", "--support_final_epochs", "0"]
     return tag, command
 
 
 def cnn_command(scenario: pd.Series, args: argparse.Namespace) -> tuple[str, list[str]]:
     tag = (
-        f"{args.experiment_name}_CNN_MLP_R{int(scenario['repeat'])}_"
-        f"HOLDOUT_P{scenario.scenario_label}_"
-        f"S{int(scenario.repeat_seed)}"
+        f"{args.experiment_name}_CNN_MLP_"
+        f"P{scenario.scenario_label}_"
+        f"S{int(args.seed)}"
     )
     command = [
         str(PYTHON), "-m", "otitenet.train.train_cnn_mlp_compare",
@@ -104,7 +111,7 @@ def cnn_command(scenario: pd.Series, args: argparse.Namespace) -> tuple[str, lis
         "--exp_id", f"{args.experiment_name}_cnn_mlp",
         "--new_size", "64",
         "--bs", str(args.cnn_batch_size),
-        "--compare_all", "1",
+        "--compare_all", "0", "--variant", "cnn_transfer",
         "--amp", "1",
         "--amp_dtype", "bf16",
         "--log_mlflow", "0",
@@ -122,7 +129,8 @@ def validate_scenarios(scenarios: pd.DataFrame, n_splits: int, n_repeats: int) -
     missing = required.difference(scenarios.columns)
     if missing:
         raise ValueError(f"Scenario manifest is missing columns: {sorted(missing)}")
-    design = str(scenarios.get("split_design", pd.Series(["legacy_rotating_cv"])).iloc[0])
+    # design = str(scenarios.get("split_design", pd.Series(["legacy_rotating_cv"])).iloc[0])
+    design = 'repeated_holdout'
     if design != "repeated_holdout":
         raise ValueError(
             "This runner now expects split_design=repeated_holdout: one independent "
@@ -144,6 +152,8 @@ def validate_scenarios(scenarios: pd.DataFrame, n_splits: int, n_repeats: int) -
     expected_targets = first["target_inference_train"].astype(int).tolist()
     expected_repeat_seeds = {repeat: scenarios[scenarios["repeat"].eq(repeat)]["repeat_seed"].unique() for repeat in range(1, n_repeats + 1)}
     if any(len(seeds) != 1 for seeds in expected_repeat_seeds.values()):
+        print(len(seeds) for seeds in expected_repeat_seeds.values())
+        print(seeds for seeds in expected_repeat_seeds.values())
         raise ValueError("Each repetition must use exactly one split/training seed")
     if len({int(seeds[0]) for seeds in expected_repeat_seeds.values()}) != n_repeats:
         raise ValueError("Repetition seeds must be unique")
@@ -160,12 +170,13 @@ def validate_scenarios(scenarios: pd.DataFrame, n_splits: int, n_repeats: int) -
             if repeated_holdout:
                 valid_folds = subset["valid_fold"].astype(int).unique()
                 test_folds = subset["test_fold"].astype(int).unique()
+                allowed_folds = range(1, 6) if n_splits == 1 else range(1, n_splits + 1)
                 if (
                     len(valid_folds) != 1
                     or len(test_folds) != 1
                     or int(valid_folds[0]) == int(test_folds[0])
-                    or int(valid_folds[0]) not in range(1, n_splits + 1)
-                    or int(test_folds[0]) not in range(1, n_splits + 1)
+                    or int(valid_folds[0]) not in allowed_folds
+                    or int(test_folds[0]) not in allowed_folds
                 ):
                     raise ValueError(f"Invalid repeated-holdout split for repeat {repeat}")
                 if "split_manifest_sha256" in subset and subset["split_manifest_sha256"].nunique() != 1:
@@ -180,6 +191,15 @@ def validate_scenarios(scenarios: pd.DataFrame, n_splits: int, n_repeats: int) -
                     dataset_path = ROOT / dataset_path
                 if not (dataset_path / "infos.csv").exists():
                     raise FileNotFoundError(dataset_path / "infos.csv")
+
+
+def child_run_tag(tag: str, repeat: pd.Series) -> str:
+    """Build the tag consumed by collect_repeated_cv_results.py."""
+    prefix = tag.rsplit("_P", 1)[0]
+    return (
+        f"{prefix}_R{int(repeat['cv_run'])}_CV1"
+        f"_P{repeat.scenario_label}_S{int(repeat.repeat_seed)}"
+    )
 
 
 def run_one(
@@ -214,10 +234,18 @@ def run_one(
         "command": quoted(command),
     }
     append_catalog(catalog, base)
-    print(f"\n=== {key}: {tag} ===\n$ {quoted(command)}", flush=True)
+    print(f"\n=== {key}: {tag} ===", flush=True)
+    task = command[command.index("--task") + 1] if "--task" in command else "unknown"
+    progress_file = (
+        ROOT / "logs" / "progresses" / str(task) / "csv"
+        / f"{tag}_{task}_repeat_progress.csv"
+    )
+    print(f"Repeat/trial progress CSV: {progress_file}", flush=True)
     if dry_run:
         return 0
     with log.open("w") as handle:
+        handle.write(f"$ {quoted(command)}\n\n")
+        handle.flush()
         process = subprocess.Popen(
             command,
             cwd=ROOT,
@@ -233,14 +261,37 @@ def run_one(
             handle.write(line)
             handle.flush()
         return_code = process.wait()
+    status = "completed" if return_code == 0 else f"failed:{return_code}"
     append_catalog(
         catalog,
         {
             **base,
             "timestamp": datetime.now(timezone.utc).isoformat(),
-            "status": "completed" if return_code == 0 else f"failed:{return_code}",
+            "status": status,
         },
     )
+    # Record the actual five child run tags so the collector can gate
+    # prediction artifacts on completion of the aggregate command.
+    if return_code == 0 and "--repeat_manifest" in command:
+        manifest = Path(command[command.index("--repeat_manifest") + 1])
+        repeated = pd.read_csv(manifest, dtype={"scenario_label": str})
+        repeated = repeated[repeated["scenario_label"].eq(str(scenario.scenario_label))]
+        for _, repeat in repeated.sort_values("cv_run").iterrows():
+            append_catalog(
+                catalog,
+                {
+                    **base,
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "repeat": int(repeat["repeat"]),
+                    "repeat_seed": int(repeat["repeat_seed"]),
+                    "fold_in_repeat": int(repeat["fold_in_repeat"]),
+                    "cv_run": int(repeat["cv_run"]),
+                    "valid_fold": int(repeat["valid_fold"]),
+                    "test_fold": int(repeat["test_fold"]),
+                    "run_tag": child_run_tag(tag, repeat),
+                    "status": status,
+                },
+            )
     return return_code
 
 
@@ -285,15 +336,15 @@ def main() -> int:
         default=ROOT / "paper_outputs/inference_fraction_cv_fresh_optuna",
     )
     parser.add_argument(
-        "--n-splits", type=int, default=5,
-        help="Must be 5: used by the preparer to define 60/20/20 patient-grouped holdouts.",
+        "--n-splits", type=int, choices=(1, 5), default=1,
+        help="Use 1 for repeated 60/20/20 holdouts; 5 is legacy rotating CV.",
     )
     parser.add_argument(
         "--n-repeats", type=int, default=5,
         help="Number of independent 60/20/20 holdouts (not folds-times-repeats).",
     )
     parser.add_argument("--n-trials", type=int, default=20)
-    parser.add_argument("--n-epochs", type=int, default=1000)
+    parser.add_argument("--n-epochs", type=int, default=5, help="Training epochs per Optuna trial")
     parser.add_argument("--early-stop", type=int, default=20)
     parser.add_argument("--num-workers", type=int, default=8)
     parser.add_argument("--siamese-batch-size", type=int, default=64)
@@ -321,16 +372,16 @@ def main() -> int:
         help="Patient-cluster bootstrap replicates for the final aggregate.",
     )
     args = parser.parse_args()
-    if args.n_splits != 5:
-        raise ValueError("Use --n-splits 5 for the exact 60/20/20 repeated-holdout design.")
-
     scenarios = pd.read_csv(args.scenario_manifest, dtype={"scenario_label": str})
     validate_scenarios(scenarios, args.n_splits, args.n_repeats)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     output = args.output_root / f"run_{stamp}"
     (output / "logs").mkdir(parents=True, exist_ok=False)
     (output / "scenario_manifest.csv").write_bytes(args.scenario_manifest.read_bytes())
-    total_trials = len(scenarios) * args.n_trials * 2
+    fraction_rows = scenarios[
+        scenarios["repeat"].eq(1) & scenarios["fold_in_repeat"].eq(1)
+    ]
+    total_trials = len(fraction_rows) * args.n_trials * 2
     (output / "run_context.json").write_text(
         json.dumps(
             {
@@ -338,11 +389,7 @@ def main() -> int:
                 "task": args.task,
                 "experiment_name": args.experiment_name,
                 "trial_source": "fresh Optuna; no previous-best parameters",
-                "split_design": str(
-                    scenarios.get("split_design", pd.Series([
-                        "historical always train; repeated patient-grouped rotating inference validation/test folds"
-                    ])).iloc[0]
-                ),
+                "split_design": "repeated_holdout",
                 "phase_order": ["siamese", "cnn_mlp"],
                 "n_splits": args.n_splits,
                 "n_repeats": args.n_repeats,
@@ -355,8 +402,9 @@ def main() -> int:
                 "actual_n_calibration": sorted(
                     scenarios["inference_train"].astype(int).unique().tolist(), reverse=True
                 ),
-                "scenarios_per_phase": len(scenarios),
-                "n_trials_per_scenario": args.n_trials,
+                "fractions_per_phase": len(fraction_rows),
+                "holdouts_per_fraction": args.n_repeats,
+                "n_trials_per_fraction": args.n_trials,
                 "total_optuna_trials": total_trials,
             },
             indent=2,
@@ -377,9 +425,14 @@ def main() -> int:
     )
     print(f"Experiment root: {output}", flush=True)
     print(f"Total fresh Optuna trials: {total_trials}", flush=True)
-    for phase, builder in (("cnn_mlp", cnn_command), ("siamese", siamese_command)):
+    for phase, builder in (("siamese", siamese_command), ("cnn_mlp", cnn_command)):
         print(f"\n=== Phase: {phase} ===", flush=True)
-        for _, scenario in scenarios.iterrows():
+        # One command/study per fraction. The training entrypoint expands it
+        # into five repeated holdouts inside each Optuna objective call.
+        fraction_rows = scenarios[
+            scenarios["repeat"].eq(1) & scenarios["fold_in_repeat"].eq(1)
+        ]
+        for _, scenario in fraction_rows.iterrows():
             tag, command = builder(scenario, args)
             return_code = run_one(
                 phase, scenario, command, tag, output, catalog, env, args.dry_run

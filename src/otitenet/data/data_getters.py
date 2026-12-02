@@ -137,7 +137,7 @@ def get_best_values(values):
     return best_values
 
 
-def get_images(path, normalize, size=224, train_datasets=None, valid_dataset=None, test_dataset=None):
+def get_images(path, normalize, size=224, train_datasets=None, valid_dataset=None, test_dataset=None, base_resize_size=64):
     path = resolve_processed_dataset_path(path, train_datasets, valid_dataset, test_dataset)
     pngs = []
     labels = []
@@ -153,8 +153,8 @@ def get_images(path, normalize, size=224, train_datasets=None, valid_dataset=Non
 
         png = Image.open(f"{path}/{im}").convert('RGB')
         # Always downsample first to a low-res anchor, then upscale to target size
-        downsample_size = 64
-        png = png.resize((downsample_size, downsample_size))
+        if int(base_resize_size) > 0:
+            png = png.resize((int(base_resize_size), int(base_resize_size)))
         if size != -1:
             png = png.resize((size, size))
         arr = np.array(png, dtype=np.float32) / 255.0  # Convert to [0,1] float
@@ -173,12 +173,24 @@ def get_images(path, normalize, size=224, train_datasets=None, valid_dataset=Non
     return np.array(pngs), np.array(names), np.array(labels), np.array(datasets), np.array(groups)
 
 
+class TrainingViews(torch.utils.data.Dataset):
+    """One canonical view and explicit independent augmented views per image."""
+    def __init__(self, canonical, augmented, n_views):
+        self.canonical, self.augmented = canonical, augmented
+        self.n_views = max(1, int(n_views))
+    def __len__(self):
+        return len(self.canonical) * self.n_views
+    def __getitem__(self, index):
+        image, view = divmod(index, self.n_views)
+        return (self.canonical if view == 0 else self.augmented)[image]
+
+
 def get_images_loaders(data, random_recs, weighted_sampler, 
                        is_transform, samples_weights, epoch, 
                        unique_labels, triplet_dloss, prototypes_to_use, batch_encoder,
                        n_positives=1, n_negatives=1,
                        prototypes=None, bs=64, size=224, normalize='yes', n_aug=1,
-                       num_workers=0):
+                       num_workers=0, support_triplet_mode="off"):
     """
 
     Args:
@@ -234,7 +246,14 @@ def get_images_loaders(data, random_recs, weighted_sampler,
         batch_encoder = LabelEncoder()
         batch_encoder.fit(data['batches']['train'])
 
+    support_mask = np.asarray(data['batches']['train']) == 'inference'
     train_set = Dataset1(data=data['inputs']['train'],
+                         support_triplet_mode=support_triplet_mode,
+                         support_data=np.asarray(data['inputs']['train'])[support_mask],
+                         support_labels=np.asarray(data['labels']['train'])[support_mask],
+                         support_names=np.asarray(data['names']['train'])[support_mask],
+                         support_old_labels=np.asarray(data['old_labels']['train'])[support_mask],
+                         support_batches=np.asarray(data['batches']['train'])[support_mask],
                          epoch=epoch,
                          unique_labels=unique_labels,
                          names=data['names']['train'],
@@ -353,13 +372,14 @@ def get_images_loaders(data, random_recs, weighted_sampler,
 
                             ),
     }
-    all_set = Dataset1(data['inputs']['all'],
+    # Inductive domain training must never consume held-out or unused images.
+    all_set = Dataset1(data['inputs']['train'],
                        epoch,
                        unique_labels,
-                       data['names']['all'],
-                       data['labels']['all'],
-                       data['old_labels']['all'],
-                       data['batches']['all'],
+                       data['names']['train'],
+                       data['labels']['train'],
+                       data['old_labels']['train'],
+                       data['batches']['train'],
                          n_positives=n_positives,
                          n_negatives=n_negatives,
                        sets=None,
@@ -417,6 +437,34 @@ def get_images_loaders(data, random_recs, weighted_sampler,
                                 worker_init_fn=worker_init_fn
                                 )        
 
+    from torch.utils.data import Subset
+    from copy import copy
+    reference_set = copy(train_set)
+    reference_set.transform = transform
+    reference_set.support_triplet_mode = "off"
+    reference_set.triplet_loss = False
+    reference_set.triplet_dloss = 'no'
+    reference_set.prototypes_to_use = 'no'
+    reference_set.set_prototypes({})
+    reference_set.set_class_prototypes({})
+    reference_set.set_batch_prototypes({})
+    loaders['reference'] = DataLoader(reference_set, batch_size=bs, shuffle=False,
+                                      drop_last=False, num_workers=resolved_workers)
+    # n_aug means total views: one unaugmented view plus n_aug-1 random views.
+    base_train = copy(train_set)
+    base_train.transform = transform
+    if getattr(base_train, "support_dataset", None) is not None:
+        base_train.support_dataset = copy(base_train.support_dataset)
+        base_train.support_dataset.transform = transform
+    views = TrainingViews(base_train, train_set, n_aug)
+    base_weights = np.asarray(samples_weights['train'], dtype=float)
+    if support_triplet_mode in ('support_only','support_anchor'):
+        base_weights = base_weights[support_mask]
+    weights = np.repeat(base_weights, n_aug)
+    loaders['train'] = DataLoader(views, batch_size=bs,
+        sampler=WeightedRandomSampler(weights, len(weights), replacement=True) if weighted_sampler else None,
+        shuffle=not bool(weighted_sampler), drop_last=False,
+        num_workers=resolved_workers, worker_init_fn=worker_init_fn)
     return loaders
 
 
@@ -436,12 +484,13 @@ class GetData:
             get_images(path, args.normalize, args.new_size, 
                        getattr(args, 'train_datasets', None),
                        getattr(args, 'valid_dataset', None),
-                       getattr(args, 'test_dataset', None))
+                       getattr(args, 'test_dataset', None),
+                       base_resize_size=getattr(args, 'base_resize_size', 64))
         self.data['old_labels']['all'] = self.data['labels']['all']
         label_scheme = label_scheme_for_task(getattr(args, 'task', 'notNormal'))
         new_labels = []
         for label in self.data['labels']['all']:
-            if label_scheme in {'binary', 'four_class'}:
+            if label_scheme in {'binary', 'four_class', 'three_class', 'five_class'}:
                 new_labels += [normalize_label(label, scheme=label_scheme, strict=True)]
             elif args.task == 'otitis':
                 if label in ['Chronic otitis media', 'Chornic', 'Effusion', 'Aom', 
@@ -523,6 +572,18 @@ class GetData:
             else:
                 self.split_deterministic(valid=valid)
 
+        if getattr(args, 'evaluation_protocol', '') in ('patient_inductive_v2', 'patient_inductive_v3_cv4x5_binary', 'patient_inductive_v3_cv4x5_4classes'):
+            from otitenet.utils.experiment_contract import validate_infos
+            infos = pd.read_csv(f"{path}/infos.csv")
+            # A rare class may be absent from small Quebec supports even though
+            # both classes exist in the external training pool. Keep patient and
+            # train/valid/test leakage checks; relax only target-support coverage.
+            allow_partial_support = str(getattr(args, "task", "")) in {"otitenet_perforation_binary_v1_20261102", "otitenet_crop_4classes_20261102", "otitenet_crop_4classes_curated_20261103", "otitenet_crop_binary_benignwax_tube_20261103", "otitenet_v2_hpo_cv10_binary_20261103", "otitenet_v2_hpo_cv10_four_classes_20261103", "otitenet_v2_hpo_cv10_binary_stratified_20261103", "otitenet_v2_hpo_cv10_four_classes_stratified_20261103"}
+            validate_infos(infos, require_support_classes=not allow_partial_support)
+            expected = int(getattr(args, 'n_calibration', 0))
+            actual = int(np.sum(self.data['batches']['train'] == 'inference'))
+            if expected != actual:
+                raise ValueError(f"Support count mismatch: requested {expected}, loaded {actual}")
         if manifest_dir is not None:
             self.save_split_manifests(manifest_dir)
         self.prototypes = {

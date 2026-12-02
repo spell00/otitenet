@@ -36,7 +36,7 @@ class ReverseLayerF(Function):
 
 
 class Net(nn.Module):
-    def __init__(self, device, n_cats, n_batches, model_name='resnet18', is_stn=1, n_subcenters=3):
+    def __init__(self, device, n_cats, n_batches, model_name='resnet18', is_stn=1, n_subcenters=3, embedding_version='legacy'):
         super(Net, self).__init__()
         self.device = device
         self.model_name = model_name
@@ -119,6 +119,27 @@ class Net(nn.Module):
         elif model_name == 'densenet121':
             self.subcenters = nn.Parameter(torch.randn(n_cats, n_subcenters, 1000).to(device))
 
+
+        self.embedding_version = embedding_version
+        if embedding_version == 'penultimate_v2':
+            dim = self.linear.in_features
+            if model_name.startswith('densenet'):
+                dim = self.model.classifier.in_features
+                self.model.classifier = nn.Identity()
+            elif model_name.startswith('efficientnet'):
+                dim = self.model.classifier[-1].in_features
+                self.model.classifier = nn.Identity()
+            elif model_name.startswith('vit_'):
+                dim = self.model.heads.head.in_features
+                self.model.heads = nn.Identity()
+            elif model_name == 'vgg16':
+                dim = self.model.classifier[-1].in_features
+                self.model.classifier[-1] = nn.Identity()
+            self.linear = nn.Linear(dim, n_cats).to(device)
+            self.dann = nn.Linear(dim, n_batches).to(device)
+            self.subcenters = nn.Parameter(torch.randn(n_cats, n_subcenters, dim, device=device))
+        elif embedding_version != 'legacy':
+            raise ValueError(f'Unknown embedding version: {embedding_version}')
 
         # Spatial transformer localization-network (unchanged)
         self.localization = nn.Sequential(

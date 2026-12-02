@@ -26,7 +26,9 @@ class Dataset1(Dataset):
                  batches=None, n_positives=1, n_negatives=1,
                  sets=None, transform=None, crop_size=-1,
                  add_noise=False, random_recs=False, triplet_dloss=False, 
-                 triplet_loss=True, prototypes_to_use='no', batch_encoder=None):
+                 triplet_loss=True, prototypes_to_use='no', batch_encoder=None,
+                 support_data=None, support_labels=None, support_names=None, support_old_labels=None,
+                 support_batches=None, support_triplet_mode='off'):
         """
 
         Args:
@@ -54,7 +56,7 @@ class Dataset1(Dataset):
         self.transform = transform
         self.crop_size = crop_size
         self.old_labels = old_labels
-        self.unique_labels = unique_labels
+        self.unique_labels = np.asarray(unique_labels)
         self.unique_batches = np.unique(batches)
         # Use provided encoder or create a new one
         if batch_encoder is not None:
@@ -71,6 +73,19 @@ class Dataset1(Dataset):
         self.epoch = epoch
         self.n_positives = n_positives
         self.n_negatives = n_negatives
+        self.support_triplet_mode = support_triplet_mode
+        self.support_dataset = None
+        if support_triplet_mode != 'off':
+            if support_data is None or len(support_data) == 0:
+                raise ValueError('Support adaptation requires a nonempty labelled support set')
+            if len(set(np.asarray(support_labels))) < 2:
+                raise ValueError('Support adaptation requires every class')
+            self.support_dataset = Dataset1(support_data, epoch, unique_labels, names=support_names,
+                labels=support_labels, old_labels=support_old_labels, batches=support_batches,
+                transform=transform, triplet_dloss='no', batch_encoder=self.batch_encoder)
+            if support_triplet_mode == 'support_anchor':
+                self.support_dataset._sample_label = self._sample_label
+                self.support_dataset._sample_negative_label = self._sample_negative_label
 
     def set_labels_and_batches(self, labels, batches):
         self.labels = labels
@@ -102,6 +117,8 @@ class Dataset1(Dataset):
         return candidates[np.random.randint(0, len(candidates))]
 
     def __len__(self):
+        if self.support_triplet_mode in ('support_only','support_anchor'):
+            return len(self.support_dataset)
         return len(self.samples)
 
     def set_epoch(self, epoch):
@@ -117,6 +134,24 @@ class Dataset1(Dataset):
         self.batch_prototypes = prototypes
 
     def __getitem__(self, idx):
+        mode = self.support_triplet_mode
+        if mode in ('support_only','support_anchor'):
+            return self.support_dataset[idx % len(self.support_dataset)]
+        if mode == 'support_any':
+            role = np.random.randint(0, 3)
+            if role == 0:
+                return self.support_dataset[idx % len(self.support_dataset)]
+            sample = list(self._getitem_standard(idx))
+            if role == 1 and sample[3] not in self.support_dataset.available_labels:
+                role = 2
+            candidates = [v for v in self.support_dataset.available_labels if v != sample[3]]
+            label = sample[3] if role == 1 else candidates[np.random.randint(len(candidates))]
+            value = self.support_dataset._sample_label(label)
+            sample[6 if role == 1 else 7] = self.transform(value).squeeze() if self.transform else value
+            return tuple(sample)
+        return self._getitem_standard(idx)
+
+    def _getitem_standard(self, idx):
         meta_to_rec = None
         if self.labels is not None:
             cat = self.cats[idx]

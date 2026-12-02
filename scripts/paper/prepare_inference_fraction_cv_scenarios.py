@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Prepare rotating inference-only validation/test folds and calibration fractions.
+"""Prepare inference fraction scenarios with CV or repeated 60/20/20 holdouts.
 
 Historical samples are always assigned to training.  The inference samples are
-partitioned once with StratifiedGroupKFold.  For CV run i, fold i is validation,
-fold i+1 (cyclically) is test, and calibration samples are drawn from the other
-folds.  Calibration subsets are nested within each CV run.
+    partitioned with StratifiedGroupKFold. In repeated-holdout mode
+    (``--n-splits 1``), each repeat creates a fresh five-way partition, uses
+    folds 1 and 2 as validation and test, and draws nested calibration subsets
+    from the remaining three folds (60% of inference). Thus every fraction in
+    a repeat has exactly the same validation and test rows.
 """
 from __future__ import annotations
 
@@ -94,7 +96,12 @@ def make_fold_assignments(
         raise ValueError(f"Group column {group_column!r} contains missing values")
 
     labels = inference["label"].astype(str).to_numpy()
-    groups = inference[group_column].astype(str).to_numpy()
+    raw_groups = inference[group_column].astype(str)
+    # Randomize group ordering too: equal class-count groups can otherwise receive
+    # identical SGKF assignments across seeds in some sklearn versions.
+    order = np.random.default_rng(seed).permutation(sorted(raw_groups.unique()))
+    mapping = {group:index for index,group in enumerate(order)}
+    groups = raw_groups.map(mapping).to_numpy()
     splitter = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=seed)
     assignments = np.zeros(len(inference), dtype=np.int64)
     dummy = np.zeros(len(inference), dtype=np.int8)
@@ -133,7 +140,17 @@ def select_from_queues(pool: pd.DataFrame, queues: dict[str, list[int]], n_sampl
 def nested_group_order(pool: pd.DataFrame, group_column: str, seed: int) -> list[str]:
     """Return one deterministic patient order shared by every support fraction."""
     groups = sorted(pool[group_column].astype(str).unique())
-    return np.random.default_rng(seed).permutation(groups).tolist()
+    ordered = np.random.default_rng(seed).permutation(groups).tolist()
+    labels = {g:set(pool.loc[pool[group_column].astype(str).eq(g), 'label'].astype(str)) for g in groups}
+    missing = set(pool['label'].astype(str))
+    prefix = []
+    while missing:
+        best = max(ordered, key=lambda g: (len(labels[g] & missing), -int((pool[group_column].astype(str)==g).sum())))
+        if not labels[best] & missing:
+            raise ValueError('Cannot cover every support class')
+        prefix.append(best); ordered.remove(best); missing -= labels[best]
+    return prefix + ordered
+
 
 
 def select_group_prefix(
@@ -147,7 +164,15 @@ def select_group_prefix(
         return set()
     sizes = pool.groupby(pool[group_column].astype(str)).size().to_dict()
     cumulative = np.cumsum([int(sizes[group]) for group in ordered_groups])
-    prefix_length = int(np.argmin(np.abs(cumulative - target_images))) + 1
+    classes = set(pool['label'].astype(str))
+    covered = set()
+    minimum = 0
+    for group in ordered_groups:
+        minimum += 1
+        covered.update(pool.loc[pool[group_column].astype(str).eq(group), 'label'].astype(str))
+        if covered == classes:
+            break
+    prefix_length = int(np.argmin(np.abs(cumulative[minimum-1:] - target_images))) + minimum
     selected_groups = set(ordered_groups[:prefix_length])
     return set(pool.index[pool[group_column].astype(str).isin(selected_groups)].astype(int))
 
@@ -176,11 +201,12 @@ def validate_manifest(
     fractions: list[float],
 ) -> None:
     manifest = pd.DataFrame(rows)
-    expected = n_repeats * n_splits * len(fractions)
+    folds_per_repeat = 1 if n_splits == 1 else n_splits
+    expected = n_repeats * folds_per_repeat * len(fractions)
     if len(manifest) != expected:
         raise AssertionError(f"Expected {expected} scenarios, found {len(manifest)}")
     for repeat in range(1, n_repeats + 1):
-        for fold in range(1, n_splits + 1):
+        for fold in range(1, folds_per_repeat + 1):
             subset = manifest[
                 manifest["repeat"].eq(repeat) & manifest["fold_in_repeat"].eq(fold)
             ]
@@ -188,7 +214,7 @@ def validate_manifest(
                 raise AssertionError(f"Unexpected fraction order for repeat {repeat}, fold {fold}")
             if subset["valid_fold"].nunique() != 1 or int(subset["valid_fold"].iloc[0]) != fold:
                 raise AssertionError(f"Unexpected validation fold for repeat {repeat}, fold {fold}")
-            expected_test = fold % n_splits + 1
+            expected_test = 2 if n_splits == 1 else fold % n_splits + 1
             if subset["test_fold"].nunique() != 1 or int(subset["test_fold"].iloc[0]) != expected_test:
                 raise AssertionError(f"Unexpected test fold for repeat {repeat}, fold {fold}")
 
@@ -204,7 +230,7 @@ def main() -> int:
     parser.add_argument("--prefix", default="USA_Turquie_Chili_GMFUNL_inference_fraction_v2")
     parser.add_argument("--fractions", default=DEFAULT_FRACTIONS)
     parser.add_argument("--n-splits", type=int, default=5)
-    parser.add_argument("--n-repeats", type=int, default=1)
+    parser.add_argument("--n-repeats", type=int, default=5)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
         "--group-column",
@@ -225,6 +251,12 @@ def main() -> int:
 
     infos_path = args.base_dir / "infos.csv"
     base = pd.read_csv(infos_path)
+    # Remove exact metadata duplicates; conflicting labels/domains fail closed.
+    if base.groupby('name')[['label','dataset']].nunique().gt(1).any().any():
+        raise ValueError('Same image name has conflicting labels or domains')
+    base = base.drop_duplicates('name').reset_index(drop=True)
+    if args.group_column != 'subject_id':
+        raise ValueError('Corrected experiments require --group-column subject_id')
     required = {"dataset", "name", "label"}
     missing = required.difference(base.columns)
     if missing:
@@ -243,12 +275,14 @@ def main() -> int:
     rows: list[dict[str, object]] = []
     fold_manifest_paths: list[Path] = []
     total_inference = len(inference)
+    folds_per_repeat = 1 if args.n_splits == 1 else args.n_splits
+    partition_splits = 5 if args.n_splits == 1 else args.n_splits
     for repeat in range(1, args.n_repeats + 1):
         repeat_seed = args.seed + repeat - 1
         repeated = inference.copy()
         repeated["cv_fold"] = make_fold_assignments(
             repeated,
-            n_splits=args.n_splits,
+            n_splits=partition_splits,
             seed=repeat_seed,
             group_column=args.group_column,
         )
@@ -265,10 +299,10 @@ def main() -> int:
         fold_manifest_paths.append(fold_manifest_path)
         fold_sha = hashlib.sha256(fold_manifest_path.read_bytes()).hexdigest()
 
-        for fold in range(1, args.n_splits + 1):
-            cv_run = (repeat - 1) * args.n_splits + fold
+        for fold in range(1, folds_per_repeat + 1):
+            cv_run = (repeat - 1) * folds_per_repeat + fold
             valid_fold = fold
-            test_fold = fold % args.n_splits + 1
+            test_fold = 2 if args.n_splits == 1 else fold % args.n_splits + 1
             valid_idx = set(repeated.index[repeated["cv_fold"].eq(valid_fold)].astype(int))
             test_idx = set(repeated.index[repeated["cv_fold"].eq(test_fold)].astype(int))
             candidate = repeated[~repeated["cv_fold"].isin([valid_fold, test_fold])]
@@ -310,6 +344,8 @@ def main() -> int:
 
                 inference_groups = output.loc[inference.index, "group"]
                 summary = {
+                "evaluation_protocol": "patient_inductive_v2",
+                "support_selection": "class_covered_patient_prefix",
                 "repeat": repeat,
                 "repeat_seed": repeat_seed,
                 "fold_in_repeat": fold,
@@ -338,6 +374,7 @@ def main() -> int:
                 ),
                 "historical_train": int(output.loc[historical.index, "group"].eq("train").sum()),
                 "fold_manifest_sha256": fold_sha,
+                "split_manifest_sha256": fold_sha,
                 "infos_sha256": hashlib.sha256((output_dir / "infos.csv").read_bytes()).hexdigest(),
                 }
                 (output_dir / "scenario_summary.json").write_text(

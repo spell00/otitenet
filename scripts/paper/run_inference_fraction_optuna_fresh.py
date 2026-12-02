@@ -75,7 +75,7 @@ def cnn_command(scenario: pd.Series, args: argparse.Namespace) -> tuple[str, lis
     command = [str(PYTHON), "-m", "otitenet.train.train_cnn_mlp_compare", *common(scenario, args, tag),
         "--exp_id", "inference_fraction_fresh_cnn_mlp",
         "--new_size", "64", "--bs", str(args.cnn_batch_size),
-        "--compare_all", "1", "--amp", "1", "--amp_dtype", "bf16",
+        "--compare_all", "0", "--variant", "cnn_transfer", "--amp", "1", "--amp_dtype", "bf16",
         "--log_mlflow", "0", "--verbose", "1"]
     return tag, command
 
