@@ -515,6 +515,22 @@ def args_from_inference_row(base_args, row_dict: Dict[str, Any]):
         except Exception:
             pass
 
+    if row_log_path:
+        from pathlib import Path
+        import json
+        directory = Path(str(row_log_path))
+        for candidate in (directory/'run_metadata.json', directory.parent/'run_metadata.json'):
+            if candidate.is_file():
+                metadata = json.loads(candidate.read_text())
+                saved = {**metadata.get('args',{}), **metadata.get('optimized_params',{})}
+                for key in ('new_size','normalize','n_aug','variant','path','seed','n_calibration','prototypes_to_use','classif_loss','dloss','fgsm','n_neighbors','train_datasets','valid_dataset','test_dataset'):
+                    if key in saved:
+                        setattr(args, key, saved[key])
+                for key in ('embedding_version','base_resize_size','siamese_inference','matching_temperature','matching_metric'):
+                    if key in saved:
+                        row[key] = saved[key]
+                break
+
     model_id = _row_get(row, "Registry ID", "DB Model ID", "model_id", "id")
     if model_id is None and "Registry ID" not in row:
         model_id = _row_get(row, "Model ID")
@@ -525,8 +541,15 @@ def args_from_inference_row(base_args, row_dict: Dict[str, Any]):
             args.model_id = model_id
 
     mapping = {
+        "siamese_inference": ("siamese_inference", "Siamese Inference"),
+        "matching_temperature": ("matching_temperature", "Matching Temperature"),
+        "matching_metric": ("matching_metric", "Matching Metric"),
+        "embedding_version": ("embedding_version", "Embedding Version"),
+        "base_resize_size": ("base_resize_size", "Base Resize Size"),
         "model_name": ("Model Name", "model_name", "Model"),
-        "new_size": ("NSize", "nsize", "Size"),
+        "new_size": ("NSize", "nsize", "Size", "new_size"),
+        "n_aug": ("N Aug", "N_Aug", "n_aug"),
+        "variant": ("Variant", "variant"),
         "fgsm": ("FGSM", "fgsm"),
         "prototypes_to_use": ("Prototypes", "prototypes", "prototype"),
         "n_positives": ("NPos", "npos", "n_positives"),
@@ -665,6 +688,9 @@ def unseen_evaluation_splits_for_args(args) -> Tuple[Dict[str, str], Optional[st
     if missing:
         return {}, infos_path, f"split manifest is missing columns: {', '.join(missing)}"
 
+    filename_groups = infos.assign(_filename=infos['name'].map(lambda x: os.path.basename(str(x)).casefold())).groupby('_filename')['group'].nunique()
+    if filename_groups.gt(1).any():
+        return {}, infos_path, "same image filename appears in multiple splits"
     groups = infos["group"].astype(str).str.strip().str.lower()
     eligible = infos.loc[groups.isin({"valid", "test"}), ["name", "group"]]
     split_by_name = {

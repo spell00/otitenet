@@ -4,9 +4,14 @@
 from __future__ import annotations
 
 import os
+import json
 import pickle
 import re
 import traceback
+import queue
+import threading
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
+from pathlib import Path
 from typing import Any, Dict, Iterable, List, Tuple
 
 import numpy as np
@@ -18,11 +23,12 @@ from matplotlib import pyplot as plt
 from sklearn.discriminant_analysis import LinearDiscriminantAnalysis, QuadraticDiscriminantAnalysis
 from sklearn.ensemble import GradientBoostingClassifier, RandomForestClassifier
 from sklearn.linear_model import LogisticRegression, RidgeClassifier
-from sklearn.metrics import accuracy_score, confusion_matrix, matthews_corrcoef, precision_recall_fscore_support, roc_auc_score
+from sklearn.metrics import accuracy_score, confusion_matrix, matthews_corrcoef, precision_recall_fscore_support, roc_auc_score, roc_curve
 from sklearn.naive_bayes import GaussianNB
 from sklearn.neighbors import KNeighborsClassifier
 from sklearn.svm import LinearSVC, SVC
 from sklearn.tree import DecisionTreeClassifier
+from threadpoolctl import threadpool_limits
 
 from otitenet.app.display_metrics import _arrow_safe_dataframe
 from otitenet.app.model_loading import load_model_and_prototypes
@@ -36,9 +42,15 @@ from otitenet.app.utils import (
     format_classifier_config,
     get_model_params_path,
     get_optimization_cache_file_path,
+    load_optimization_cache_dict,
+    fold_from_model_row,
+    repeat_from_model_row,
+    support_label_from_model_row,
+    _resolve_split_predictions_csv,
     split_config_key,
     split_combo_key_from_row,
     split_combo_key_to_values,
+    split_embedding_view_config,
 )
 from otitenet.app.services.embedding_optimization_service import (
     args_from_model_row,
@@ -65,7 +77,32 @@ BASELINE_DISPLAY_NAMES = {
     "qda": "Quadratic Discriminant",
 }
 
-LEARNED_HEAD_CACHE_VERSION = 2
+LEARNED_HEAD_CACHE_VERSION = 4
+EMBEDDING_VIEW_LABELS = {
+    "raw": "Raw embedding",
+    "l2": "L2-normalized embedding",
+}
+
+# One GPU/model encoding section at a time. After a worker has its embeddings,
+# it releases this lock and computes all of its classifier heads on CPU while
+# the next repeat/model is being encoded.
+_HEAD_ENCODING_LOCK = threading.Lock()
+
+# Optimization caches are read-modify-written pickle files. Serialize this
+# small critical section so concurrent n_aug jobs cannot clobber each other.
+_HEAD_CACHE_WRITE_LOCK = threading.Lock()
+
+
+class _CNNFeatureAdapter(torch.nn.Module):
+    """Expose a supervised CNN's penultimate features as its encoding output."""
+
+    def __init__(self, model):
+        super().__init__()
+        self.model = model
+
+    def forward(self, inputs):
+        logits, features = self.model(inputs)
+        return features, logits
 
 
 # -------------------------------------------------
@@ -105,6 +142,8 @@ def _first_nonblank(*values):
 
 def _infer_head_family(config_or_label) -> str:
     text = str(config_or_label or "").lower()
+    if "::" in text:
+        text = text.split("::", 1)[1]
 
     if text.strip().isdigit():
         return "knn"
@@ -143,6 +182,48 @@ def _family_display_name(family: str) -> str:
     if family == "gmm":
         return "GMM prototypes"
     return BASELINE_DISPLAY_NAMES.get(family, family)
+
+
+def _architecture_from_model_row(model_row, model_args=None) -> str:
+    """Apply the app-wide CNN/Siamese convention to a model row."""
+    row = model_row if isinstance(model_row, dict) else {}
+    def first_architecture_value(*values):
+        for value in values:
+            if value is None:
+                continue
+            text = str(value).strip()
+            if text and text.lower() not in {"nan", "null", "<na>"}:
+                return text
+        return ""
+
+    provenance = " ".join(
+        first_architecture_value(row.get(key))
+        for key in (
+            "Kind", "kind", "Variant", "variant", "_experiment", "exp ID",
+            "exp_id", "run_tag", "Log Path", "Artifact Log Path", "Source Run Path",
+        )
+    ).replace("\\", "/").lower()
+    if "cnn_mlp" in provenance or any(
+        f"/{variant}" in provenance
+        for variant in ("cnn_transfer", "cnn_scratch", "mlp")
+    ):
+        return "CNN/MLP"
+    if "siamese" in provenance:
+        return "Siamese"
+
+    classif_loss = first_architecture_value(
+        row.get("Classif_Loss"), row.get("classif_loss"), row.get("loss"),
+        getattr(model_args, "classif_loss", None),
+    )
+    dist_fct = first_architecture_value(
+        row.get("Dist_Fct"), row.get("dist_fct"),
+        getattr(model_args, "dist_fct", None),
+    )
+    if str(classif_loss or "").strip().lower() == "ce" and str(
+        dist_fct or ""
+    ).strip().lower() == "none":
+        return "CNN"
+    return "Siamese"
 
 
 def _normalize_head_entry(entry, model_row, model_args=None):
@@ -192,6 +273,21 @@ def _normalize_head_entry(entry, model_row, model_args=None):
         model_row.get("Test Dataset"),
         getattr(model_args, "test_dataset", None),
     )
+    architecture = _architecture_from_model_row(model_row, model_args)
+    provenance = {
+        key: model_row.get(key)
+        for key in (
+            "Dataset", "Artifact Dataset", "Combo Dataset", "Path", "path",
+            "exp ID", "exp_id", "run_tag", "Artifact Log Path",
+            "Best Model Dir", "Source Run Path", "Repeat", "Fold", "Support",
+            "_trial_index", "_experiment", "Repeat Valid MCC mean",
+            "Repeat Valid MCC array", "Repeat Valid MCC sample SD",
+            # Legacy names remain readable for caches written when R=5 was fixed.
+            "Five-repeat Valid MCC mean", "Five-repeat Valid MCC array",
+            "Five-repeat Valid MCC sample SD",
+        )
+        if not _is_blank_value(model_row.get(key))
+    }
 
     n_aug = None
 
@@ -199,9 +295,11 @@ def _normalize_head_entry(entry, model_row, model_args=None):
         cfg = str(entry)
         family = _infer_head_family(cfg)
         return {
+            **provenance,
             "Model ID": model_id,
             "Task": task,
             "Model": model_name,
+            "Architecture": architecture,
             "Inference Train Samples": inference_train_samples,
             "Log Path": log_path,
             "train_datasets": train_datasets,
@@ -216,6 +314,7 @@ def _normalize_head_entry(entry, model_row, model_args=None):
             "Family": family,
             "Classifier": _family_display_name(family),
             "Head": cfg,
+            "Head Origin": "Saved/recalculated head",
             "Config": cfg,
             "Train MCC": None,
             "Valid MCC": None,
@@ -263,9 +362,11 @@ def _normalize_head_entry(entry, model_row, model_args=None):
     valid_auc = entry.get("valid_auc", entry.get("Valid AUC", entry.get("auc", entry.get("AUC"))))
 
     row = {
+        **provenance,
         "Model ID": model_id,
         "Task": task,
         "Model": model_name,
+        "Architecture": architecture,
         "Inference Train Samples": inference_train_samples,
         "Log Path": log_path,
         "train_datasets": train_datasets,
@@ -280,6 +381,7 @@ def _normalize_head_entry(entry, model_row, model_args=None):
         "Family": family,
         "Classifier": _family_display_name(family),
         "Head": label,
+        "Head Origin": entry.get("head_origin", entry.get("Head Origin", "Saved/recalculated head")),
         "Config": config,
         "Train MCC": entry.get("train_mcc", entry.get("Train MCC")),
         "Valid MCC": valid_mcc,
@@ -291,6 +393,10 @@ def _normalize_head_entry(entry, model_row, model_args=None):
         "Valid Confusion Labels": entry.get("valid_confusion_labels", entry.get("Valid Confusion Labels")),
         "Test Confusion Matrix": entry.get("test_confusion_matrix", entry.get("Test Confusion Matrix")),
         "Test Confusion Labels": entry.get("test_confusion_labels", entry.get("Test Confusion Labels")),
+        "Valid ROC FPR": entry.get("valid_roc_fpr", entry.get("Valid ROC FPR")),
+        "Valid ROC TPR": entry.get("valid_roc_tpr", entry.get("Valid ROC TPR")),
+        "Test ROC FPR": entry.get("test_roc_fpr", entry.get("Test ROC FPR")),
+        "Test ROC TPR": entry.get("test_roc_tpr", entry.get("Test ROC TPR")),
         "Train AUC": entry.get("train_auc", entry.get("Train AUC")),
         "Valid AUC": valid_auc,
         "Test AUC": entry.get("test_auc", entry.get("Test AUC")),
@@ -306,6 +412,8 @@ def _normalize_head_entry(entry, model_row, model_args=None):
             key in {"ece", "brier", "valid_ece", "valid_brier", "train_accuracy", "valid_accuracy", "test_accuracy", "all_mcc", "all_auc"}
             or str(key).endswith("_confusion_matrix")
             or str(key).endswith("_confusion_labels")
+            or str(key).endswith("_roc_fpr")
+            or str(key).endswith("_roc_tpr")
             or " F1 " in str(key)
             or " Recall " in str(key)
             or " Precision " in str(key)
@@ -317,6 +425,66 @@ def _normalize_head_entry(entry, model_row, model_args=None):
     if row.get("Brier") is None and entry.get("brier") is not None:
         row["Brier"] = entry.get("brier")
     return row
+
+
+def _original_model_head_row(model_row: Dict[str, Any], model_args=None) -> Dict[str, Any]:
+    """Expose the model's original inference head alongside recalculated heads."""
+    architecture = _architecture_from_model_row(model_row, model_args)
+    if architecture in {"CNN", "CNN/MLP"}:
+        label = "Original head: MLP"
+        family = "mlp"
+    else:
+        explicit = _first_nonblank(
+            model_row.get("Original Head"),
+            model_row.get("original_head"),
+            model_row.get("siamese_inference"),
+            getattr(model_args, "siamese_inference", None),
+        )
+        if explicit:
+            name = str(explicit).strip()
+            aliases = {
+                "knn": "KNN",
+                "linearsvc": "Linear SVC",
+                "linear_svc": "Linear SVC",
+                "rbfsvc": "RBF SVC",
+                "rbf_svc": "RBF SVC",
+            }
+            name = aliases.get(name.lower(), name)
+        else:
+            neighbors = _first_nonblank(
+                model_row.get("N_Neighbors"),
+                model_row.get("n_neighbors"),
+                getattr(model_args, "n_neighbors", None),
+            )
+            name = f"KNN (k={neighbors})" if neighbors is not None else "inference head"
+        label = f"Original head: {name}"
+        family = "knn" if "knn" in name.lower() else "original_inference"
+
+    entry = {
+        "config": "original_model_head",
+        "label": label,
+        "family": family,
+        "head_origin": "Original model head",
+        "n_aug": 0,
+        "train_mcc": _first_nonblank(model_row.get("Train MCC"), model_row.get("train_mcc")),
+        "valid_mcc": _first_nonblank(
+            model_row.get("Valid MCC"), model_row.get("valid_mcc"),
+            model_row.get("MCC"), model_row.get("mcc"),
+        ),
+        "test_mcc": _first_nonblank(model_row.get("Test MCC"), model_row.get("test_mcc")),
+        "all_mcc": _first_nonblank(model_row.get("All MCC"), model_row.get("all_mcc")),
+        "valid_accuracy": _first_nonblank(
+            model_row.get("Valid Accuracy"), model_row.get("valid_accuracy")
+        ),
+        "test_accuracy": _first_nonblank(
+            model_row.get("Test Accuracy"), model_row.get("test_accuracy")
+        ),
+        "train_auc": _first_nonblank(model_row.get("Train AUC"), model_row.get("train_auc")),
+        "valid_auc": _first_nonblank(model_row.get("Valid AUC"), model_row.get("valid_auc")),
+        "test_auc": _first_nonblank(model_row.get("Test AUC"), model_row.get("test_auc")),
+        "all_auc": _first_nonblank(model_row.get("All AUC"), model_row.get("all_auc")),
+    }
+    return _normalize_head_entry(entry, model_row, model_args=model_args)
 
 
 def _best_display_heads(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -342,9 +510,175 @@ def _best_display_heads(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return df.to_dict("records")
 
 
+
+def _raw_metrics_for_cached_head(cache_result, config):
+    """Return the raw cache metrics dict for one classifier-head config."""
+    if not isinstance(cache_result, dict):
+        return {}
+
+    embedding_view, config = split_embedding_view_config(config)
+    if not config:
+        return {}
+    views = cache_result.get("embedding_views") or {}
+    if isinstance(views, dict) and isinstance(views.get(embedding_view), dict):
+        cache_result = views[embedding_view]
+
+    try:
+        k_target = int(float(config))
+    except Exception:
+        k_target = None
+
+    if k_target is not None:
+        knn_data = cache_result.get("knn") or {}
+        if isinstance(knn_data, dict):
+            for idx, item in enumerate(knn_data.get("mcc_per_k", []) or []):
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    k_value = int(float(item.get("k", idx + 1)))
+                except Exception:
+                    continue
+                if k_value == k_target:
+                    return item
+        return {}
+
+    if config.startswith("baseline_"):
+        baseline_name = config.replace("baseline_", "", 1)
+        baselines = cache_result.get("baselines") or {}
+        metrics = baselines.get(baseline_name) if isinstance(baselines, dict) else None
+        return metrics if isinstance(metrics, dict) else {}
+
+    if config.startswith("protot_"):
+        parts = config.split("_")
+        strategy = parts[1] if len(parts) > 1 else "mean"
+        try:
+            n_components = int(parts[2]) if len(parts) > 2 else None
+        except Exception:
+            n_components = None
+
+        prototypes = cache_result.get("prototypes") or {}
+        strategy_data = prototypes.get(strategy) if isinstance(prototypes, dict) else None
+        if not isinstance(strategy_data, dict):
+            return {}
+
+        best_n = strategy_data.get("best_n_components")
+        try:
+            best_n = int(best_n) if best_n is not None else None
+        except Exception:
+            best_n = None
+
+        if n_components is None or best_n is None or n_components == best_n:
+            return strategy_data
+
+        for item in strategy_data.get("per_components", []) or []:
+            if not isinstance(item, dict):
+                continue
+            try:
+                item_n = int(item.get("n_components"))
+            except Exception:
+                continue
+            if item_n == n_components:
+                return item
+        return {}
+
+    return {}
+
+
+def _restore_roc_metrics_from_raw_cache(model_args, heads):
+    """Restore ROC arrays omitted by utils.enumerate_classification_heads()."""
+    if not heads:
+        return heads
+
+    try:
+        cache = load_optimization_cache_dict(model_args) or {}
+    except Exception:
+        return heads
+
+    roc_keys = (
+        "valid_roc_fpr",
+        "valid_roc_tpr",
+        "test_roc_fpr",
+        "test_roc_tpr",
+    )
+
+    for head in heads:
+        if not isinstance(head, dict):
+            continue
+
+        n_aug = head.get("n_aug", head.get("N Aug", 0))
+        result = None
+
+        candidates = [n_aug, str(n_aug)]
+        try:
+            n_aug_int = int(float(n_aug))
+            candidates.extend([n_aug_int, str(n_aug_int)])
+        except Exception:
+            pass
+
+        for candidate in candidates:
+            if candidate in cache:
+                result = cache[candidate]
+                break
+
+        if not isinstance(result, dict):
+            continue
+
+        metrics = _raw_metrics_for_cached_head(result, head.get("config"))
+        if not isinstance(metrics, dict):
+            continue
+
+        for key in roc_keys:
+            value = metrics.get(key)
+            if value is not None:
+                head[key] = value
+
+    return heads
+
+def _hydrate_args_from_source_run(model_args, model_row):
+    """Recover cache-key fields omitted by compact leaderboard rows."""
+    source_paths = [
+        model_row.get(column)
+        for column in (
+            "Log Path", "Artifact Log Path", "Best Model Dir", "Source Run Path"
+        )
+        if isinstance(model_row, dict) and not _is_blank_value(model_row.get(column))
+    ]
+    for source_path in source_paths:
+        path = Path(str(source_path))
+        for ancestor in [path, *list(path.parents)[:3]]:
+            config_path = ancestor / "run_config.json"
+            try:
+                if not config_path.is_file():
+                    continue
+                payload = json.loads(config_path.read_text())
+            except (OSError, ValueError, TypeError):
+                continue
+            if not isinstance(payload, dict):
+                continue
+            for key in (
+                "path", "task", "model_name", "new_size", "fgsm",
+                "n_calibration", "classif_loss", "dloss", "dist_fct",
+                "normalize", "train_datasets", "valid_dataset", "test_dataset",
+                "n_positives", "n_negatives", "prototypes_to_use",
+                "prototype_strategy", "prototype_components",
+            ):
+                if not _is_blank_value(payload.get(key)):
+                    setattr(model_args, key, payload[key])
+            if any(
+                not _is_blank_value(payload.get(key))
+                for key in ("train_datasets", "valid_dataset", "test_dataset")
+            ):
+                model_args.split_config_in_path = True
+                model_args._split_config_in_path = True
+            return model_args
+    return model_args
+
+
 def _get_heads_for_model_args(model_args, model_row):
+    model_args = _hydrate_args_from_source_run(model_args, model_row)
     try:
         heads = list(enumerate_classification_heads(model_args, include_all_n_aug=True) or [])
+        heads = _restore_roc_metrics_from_raw_cache(model_args, heads)
     except Exception as e:
         # Try loading from database as fallback
         try:
@@ -404,11 +738,11 @@ def _apply_sidebar_split_filter(df: pd.DataFrame) -> pd.DataFrame:
     return filtered.reset_index(drop=True)
 
 
-def _load_top_models(ctx, top_n):
+def _load_top_models(ctx, top_n, aggregate_all: bool = False):
     active_task = st.session_state.get("production_task") or getattr(ctx.args, "task", None)
     table = st.session_state.get("best_models_table")
 
-    if table is not None:
+    if table is not None and not aggregate_all:
         try:
             df = attach_task_column(pd.DataFrame(table))
             df = filter_models_df_by_task(df, active_task)
@@ -423,11 +757,18 @@ def _load_top_models(ctx, top_n):
     try:
         from otitenet.app.pages.leaderboard import apply_active_top_models_selection, load_best_models_table
 
-        df = load_best_models_table(ctx.cursor, task=active_task)
-        df = apply_active_top_models_selection(df)
+        df = load_best_models_table(
+            ctx.cursor,
+            task=active_task,
+            include_sidebar_split=not aggregate_all,
+            include_sidebar_dataset=not aggregate_all,
+        )
+        if not aggregate_all:
+            df = apply_active_top_models_selection(df)
         df = attach_task_column(df)
         df = filter_models_df_by_task(df, active_task)
-        df = _apply_sidebar_split_filter(df)
+        if not aggregate_all:
+            df = _apply_sidebar_split_filter(df)
         if int(top_n) >= 99999:
             return df
         return df.head(int(top_n))
@@ -442,8 +783,437 @@ def _load_top_models(ctx, top_n):
         return df.head(int(top_n))
 
 
-def _load_existing_heads(ctx, top_n):
-    models_df = _load_top_models(ctx, top_n=int(top_n))
+def _progress_repeated_holdout_winners(df: pd.DataFrame, active_task: str | None) -> pd.DataFrame:
+    """Resolve mean-best complete trials using their recorded repeat run dirs."""
+    if df is None or df.empty or not active_task or "Valid MCC" not in df.columns:
+        return pd.DataFrame()
+    root = Path("logs") / "progresses" / str(active_task) / "csv"
+    frames = []
+    if root.is_dir():
+        for path in root.glob("*_repeat_progress.csv"):
+            try:
+                frame = pd.read_csv(path)
+            except (OSError, pd.errors.EmptyDataError, pd.errors.ParserError):
+                continue
+            if not frame.empty:
+                frames.append(frame)
+    if not frames:
+        return pd.DataFrame()
+    progress = pd.concat(frames, ignore_index=True, sort=False)
+    required = {"run_tag", "event", "trial_index", "repeat_index", "run_dir"}
+    if not required.issubset(progress.columns):
+        return pd.DataFrame()
+    progress = progress.copy()
+    progress["trial_index"] = pd.to_numeric(progress["trial_index"], errors="coerce")
+    progress["repeat_index"] = pd.to_numeric(progress["repeat_index"], errors="coerce")
+
+    def parse_scores(value):
+        try:
+            scores = json.loads(value) if isinstance(value, str) else value
+            return [float(score) for score in scores] if len(scores) > 1 else None
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return None
+
+    candidates = []
+    aggregate = progress[progress["event"].astype(str).eq("trial_aggregate")].copy()
+    aggregate = aggregate.sort_index().drop_duplicates(["run_tag", "trial_index"], keep="last")
+    for _, agg in aggregate.iterrows():
+        scores = parse_scores(agg.get("completed_scores"))
+        if scores is None or pd.isna(agg.get("trial_index")):
+            continue
+        tag = str(agg.get("run_tag", ""))
+        support_match = re.search(r"_P(0p\d+)", tag, re.I)
+        architecture = "CNN/MLP" if "CNN_MLP" in tag.upper() else "Siamese" if "SIAMESE" in tag.upper() else None
+        if architecture is None or support_match is None:
+            continue
+        trial = int(agg["trial_index"])
+        repeat_rows = progress[
+            progress["event"].astype(str).eq("repeat_completed")
+            & progress["run_tag"].astype(str).eq(tag)
+            & progress["trial_index"].eq(trial)
+        ].sort_index().drop_duplicates("repeat_index", keep="last")
+        repeat_ids = list(range(1, len(scores) + 1))
+        repeat_rows = repeat_rows[repeat_rows["repeat_index"].isin(repeat_ids)]
+        if sorted(repeat_rows["repeat_index"].astype(int).tolist()) != repeat_ids:
+            continue
+        mean = pd.to_numeric(pd.Series([agg.get("completed_mean")]), errors="coerce").iloc[0]
+        if pd.isna(mean):
+            mean = float(np.mean(scores))
+        candidates.append({
+            "Architecture": architecture,
+            "Support": support_match.group(1).lower(),
+            "run_tag": tag,
+            "trial": trial,
+            "mean": float(mean),
+            "scores": scores,
+            "repeats": repeat_rows,
+        })
+    if not candidates:
+        return pd.DataFrame()
+
+    path_columns = [column for column in (
+        "Source Run Path", "Log Path", "Artifact Log Path", "Best Model Dir"
+    ) if column in df.columns]
+    if not path_columns:
+        return pd.DataFrame()
+
+    def norm_path(value) -> str:
+        if _is_blank_value(value):
+            return ""
+        return str(value).replace("\\", "/").rstrip("/")
+
+    selected = []
+    cells = sorted({(item["Architecture"], item["Support"]) for item in candidates})
+    for architecture, support in cells:
+        winner = max(
+            (item for item in candidates if (item["Architecture"], item["Support"]) == (architecture, support)),
+            key=lambda item: item["mean"],
+        )
+        mapped = []
+        for _, repeat_row in winner["repeats"].sort_values("repeat_index").iterrows():
+            run_dir = norm_path(repeat_row.get("run_dir"))
+            if not run_dir:
+                mapped = []
+                break
+            mask = pd.Series(False, index=df.index)
+            for column in path_columns:
+                values = df[column].map(norm_path)
+                mask |= values.eq(run_dir) | values.str.startswith(run_dir + "/", na=False)
+            matches = df[mask].copy()
+            matches["_valid_mcc"] = pd.to_numeric(matches["Valid MCC"], errors="coerce")
+            matches = matches.dropna(subset=["_valid_mcc"])
+            if matches.empty:
+                mapped = []
+                break
+            row = matches.loc[matches["_valid_mcc"].idxmax()].copy()
+            row["Architecture"] = architecture
+            row["Support"] = support
+            row["Repeat"] = int(repeat_row["repeat_index"])
+            row["_trial_index"] = winner["trial"]
+            row["_experiment"] = winner["run_tag"]
+            row["Repeat Valid MCC mean"] = winner["mean"]
+            row["Repeat Valid MCC array"] = winner["scores"]
+            row["Repeat Valid MCC sample SD"] = float(np.std(winner["scores"], ddof=1))
+            mapped.append(row)
+        if len(mapped) == len(winner["scores"]):
+            selected.extend(mapped)
+    if not selected:
+        return pd.DataFrame()
+    return pd.DataFrame(selected).drop(columns=["_valid_mcc"], errors="ignore").reset_index(drop=True)
+
+
+def _expand_selected_models_to_complete_repeats(
+    selected_df: pd.DataFrame, all_df: pd.DataFrame, active_task: str | None
+) -> pd.DataFrame:
+    """Expand selected checkpoint rows to every repeat in their completed trial."""
+    if selected_df is None or selected_df.empty or all_df is None or all_df.empty or not active_task:
+        return pd.DataFrame()
+    root = Path("logs") / "progresses" / str(active_task) / "csv"
+    frames = []
+    for path in root.glob("*_repeat_progress.csv") if root.is_dir() else []:
+        try:
+            frame = pd.read_csv(path)
+        except (OSError, pd.errors.EmptyDataError, pd.errors.ParserError):
+            continue
+        if not frame.empty:
+            frames.append(frame)
+    if not frames:
+        return pd.DataFrame()
+    progress = pd.concat(frames, ignore_index=True, sort=False)
+    needed = {"run_tag", "event", "trial_index", "repeat_index", "run_dir"}
+    if not needed.issubset(progress.columns):
+        return pd.DataFrame()
+    progress["trial_index"] = pd.to_numeric(progress["trial_index"], errors="coerce")
+    progress["repeat_index"] = pd.to_numeric(progress["repeat_index"], errors="coerce")
+    completed_trials = {}
+    aggregate = progress[progress["event"].astype(str).eq("trial_aggregate")]
+    for _, row in aggregate.sort_index().drop_duplicates(["run_tag", "trial_index"], keep="last").iterrows():
+        try:
+            scores = json.loads(row.get("completed_scores"))
+        except (TypeError, json.JSONDecodeError):
+            scores = []
+        if isinstance(scores, list) and len(scores) > 1 and not pd.isna(row.get("trial_index")):
+            completed_trials[(str(row["run_tag"]), int(row["trial_index"]))] = len(scores)
+    repeats = progress[progress["event"].astype(str).eq("repeat_completed")].copy()
+    repeats = repeats.dropna(subset=["trial_index", "repeat_index", "run_dir"])
+    repeats = repeats.sort_index().drop_duplicates(
+        ["run_tag", "trial_index", "repeat_index"], keep="last"
+    )
+
+    path_columns = [column for column in (
+        "Source Run Path", "Log Path", "Artifact Log Path", "Best Model Dir"
+    ) if column in all_df.columns]
+    selected_path_columns = [column for column in path_columns if column in selected_df.columns]
+    selected_id_column = next((c for c in ("Model ID", "id", "model_id") if c in selected_df.columns), None)
+    all_id_column = next((c for c in ("Model ID", "id", "model_id") if c in all_df.columns), None)
+    if not path_columns or (not selected_path_columns and not (selected_id_column and all_id_column)):
+        return pd.DataFrame()
+
+    def norm(value):
+        return "" if _is_blank_value(value) else str(value).replace("\\", "/").rstrip("/")
+
+    selected_paths = {
+        norm(value)
+        for column in selected_path_columns
+        for value in selected_df[column].tolist()
+        if norm(value)
+    }
+    # Sidebar selections sometimes retain only the registry/canonical path.
+    # Recover the original artifact provenance through the stable model ID.
+    if selected_id_column and all_id_column:
+        selected_ids = {str(value) for value in selected_df[selected_id_column].dropna().tolist()}
+        id_matches = all_df[all_df[all_id_column].astype(str).isin(selected_ids)]
+        selected_paths.update(
+            norm(value)
+            for column in path_columns
+            for value in id_matches[column].tolist()
+            if norm(value)
+        )
+    trial_keys = set()
+    for _, row in repeats.iterrows():
+        run_dir = norm(row.get("run_dir"))
+        if any(path == run_dir or path.startswith(run_dir + "/") for path in selected_paths):
+            trial_keys.add((str(row["run_tag"]), int(row["trial_index"])))
+
+    expanded = []
+    for run_tag, trial in sorted(trial_keys):
+        expected_repeats = completed_trials.get((run_tag, trial))
+        if not expected_repeats:
+            continue
+        group = repeats[
+            repeats["run_tag"].astype(str).eq(run_tag)
+            & repeats["trial_index"].eq(trial)
+            & repeats["repeat_index"].isin(range(1, expected_repeats + 1))
+        ].sort_values("repeat_index")
+        if sorted(group["repeat_index"].astype(int).tolist()) != list(range(1, expected_repeats + 1)):
+            continue
+        mapped = []
+        for _, repeat_row in group.iterrows():
+            run_dir = norm(repeat_row["run_dir"])
+            mask = pd.Series(False, index=all_df.index)
+            for column in path_columns:
+                values = all_df[column].map(norm)
+                mask |= values.eq(run_dir) | values.str.startswith(run_dir + "/", na=False)
+            matches = all_df[mask].copy()
+            matches["_valid_mcc"] = pd.to_numeric(matches.get("Valid MCC"), errors="coerce")
+            matches = matches.dropna(subset=["_valid_mcc"])
+            if matches.empty:
+                mapped = []
+                break
+            item = matches.loc[matches["_valid_mcc"].idxmax()].copy()
+            item["Repeat"] = int(repeat_row["repeat_index"])
+            item["_trial_index"] = trial
+            item["_experiment"] = run_tag
+            mapped.append(item)
+        if len(mapped) == expected_repeats:
+            scores = [float(item["_valid_mcc"]) for item in mapped]
+            for item in mapped:
+                item["Repeat Valid MCC array"] = scores
+                item["Repeat Valid MCC mean"] = float(np.mean(scores))
+                item["Repeat Valid MCC sample SD"] = float(np.std(scores, ddof=1))
+            expanded.extend(mapped)
+    if not expanded:
+        return pd.DataFrame()
+    return pd.DataFrame(expanded).drop(columns=["_valid_mcc"], errors="ignore").reset_index(drop=True)
+
+
+def _load_repeated_holdout_winners(ctx) -> pd.DataFrame:
+    """Return every checkpoint from each mean-best shared Optuna trial.
+
+    A repeated-holdout Optuna trial uses one hyperparameter configuration on
+    all configured repeats and ranks it by mean validation MCC. Selecting the best model
+    independently inside each repeat would mix configurations and leak split
+    luck into the result, so reconstruct complete trials before ranking them.
+    """
+    active_task = st.session_state.get("production_task") or getattr(ctx.args, "task", None)
+    table = st.session_state.get("all_task_models_table")
+    try:
+        if table is None:
+            from otitenet.app.pages.leaderboard import load_best_models_table
+
+            df = load_best_models_table(
+                ctx.cursor,
+                task=active_task,
+                include_sidebar_split=False,
+                include_sidebar_dataset=False,
+            )
+        else:
+            df = pd.DataFrame(table)
+        df = attach_task_column(df)
+        df = filter_models_df_by_task(df, active_task)
+    except Exception:
+        return pd.DataFrame()
+    if df.empty or "Valid MCC" not in df.columns:
+        return pd.DataFrame()
+
+    progress_winners = _progress_repeated_holdout_winners(df, active_task)
+    if not progress_winners.empty:
+        return progress_winners
+
+    def provenance(row) -> str:
+        return " ".join(
+            str(row.get(column, ""))
+            for column in (
+                "exp ID", "Dataset", "Log Path", "Artifact Log Path",
+                "Best Model Dir", "Source Run Path",
+            )
+        )
+
+    def repeat_fraction(row):
+        text = provenance(row)
+        tagged = re.search(r"_R(?P<repeat>\d+)_CV\d+_P(?P<fraction>0p\d+)_S\d+", text, re.I)
+        if tagged:
+            return int(tagged.group("repeat")), tagged.group("fraction").lower()
+        pathed = re.search(
+            r"_r(?P<repeat>\d+)_holdout\d+_train(?P<fraction>0(?:p\d+)?)_seed\d+",
+            text,
+            re.I,
+        )
+        if not pathed:
+            return None, None
+        fraction = pathed.group("fraction").lower()
+        return int(pathed.group("repeat")), "0p0" if fraction == "0" else fraction
+
+    parsed = df.apply(repeat_fraction, axis=1, result_type="expand")
+    if parsed.empty:
+        return pd.DataFrame()
+    df = df.copy()
+    df["Repeat"] = parsed[0]
+    df["Support"] = parsed[1]
+    df = df[df["Repeat"].notna() & df["Support"].notna()].copy()
+    if df.empty:
+        return df
+    df["_valid_mcc"] = pd.to_numeric(df["Valid MCC"], errors="coerce")
+    df = df[df["_valid_mcc"].notna() & df["Log Path"].notna()].copy()
+    if df.empty:
+        return df
+
+    def run_config(row) -> Dict[str, Any]:
+        source_paths = [
+            row.get(column)
+            for column in (
+                "Log Path", "Artifact Log Path", "Best Model Dir", "Source Run Path"
+            )
+            if not _is_blank_value(row.get(column))
+        ]
+        candidates = []
+        for source_path in source_paths:
+            path = Path(str(source_path))
+            # Variant paths store run_config.json in their UUID parent; source
+            # paths may already be the UUID directory.  Walk a few ancestors
+            # to support canonical mirrors and original run artifacts alike.
+            for ancestor in [path, *list(path.parents)[:3]]:
+                candidates.append(ancestor / "run_config.json")
+        for candidate in candidates:
+            try:
+                if candidate.is_file():
+                    payload = json.loads(candidate.read_text())
+                    return payload if isinstance(payload, dict) else {}
+            except (OSError, ValueError, TypeError):
+                continue
+        return {}
+
+    configs = df.apply(run_config, axis=1)
+
+    def config_value(index, *keys):
+        payload = configs.loc[index]
+        for key in keys:
+            value = payload.get(key)
+            if not _is_blank_value(value):
+                return value
+        return None
+
+    df["_trial_index"] = [
+        _first_nonblank(
+            row.get("trial_index"), row.get("Trial Index"), row.get("Trial"),
+            config_value(index, "trial_index"),
+        )
+        for index, row in df.iterrows()
+    ]
+    df["_trial_index"] = pd.to_numeric(df["_trial_index"], errors="coerce")
+    df["_experiment"] = [
+        str(_first_nonblank(
+            row.get("exp ID"), row.get("exp_id"),
+            config_value(index, "exp_id"), "unknown",
+        ))
+        for index, row in df.iterrows()
+    ]
+
+    def phase(row) -> str:
+        text = " ".join(
+            str(row.get(column, ""))
+            for column in ("kind", "Kind", "exp ID", "exp_id", "Log Path")
+        ).lower()
+        if "cnn_mlp" in text or "cnn/mlp" in text:
+            variant = _first_nonblank(row.get("Variant"), row.get("variant"))
+            if not variant:
+                variant = next((v for v in ("cnn_transfer", "cnn_scratch", "mlp") if f"/{v}" in text), "unresolved")
+            return f"CNN/MLP/{variant}"
+        if "siamese" in text:
+            return "Siamese"
+        return _architecture_from_model_row(row.to_dict())
+
+    df["Architecture"] = df.apply(phase, axis=1)
+    df = df[df["_trial_index"].notna()].copy()
+    if df.empty:
+        return df
+    df["_trial_index"] = df["_trial_index"].astype(int)
+
+    # Keep architectures separate: never form a repeat array from per-repeat
+    # maxima over transfer, scratch and MLP variants.
+    repeat_keys = ["Architecture", "Support", "_experiment", "_trial_index", "Repeat"]
+    repeat_indices = df.groupby(repeat_keys, sort=True)["_valid_mcc"].idxmax()
+    repeat_winners = df.loc[repeat_indices].copy()
+
+    candidates = []
+    trial_keys = ["Architecture", "Support", "_experiment", "_trial_index"]
+    expected_by_experiment = (
+        repeat_winners.groupby(["Architecture", "Support", "_experiment"], sort=False)["Repeat"]
+        .max()
+        .astype(int)
+        .to_dict()
+    )
+    for key, frame in repeat_winners.groupby(trial_keys, sort=True):
+        repeats = sorted(set(frame["Repeat"].astype(int)))
+        expected = expected_by_experiment.get(key[:3], 0)
+        if expected <= 1 or len(frame) != expected or repeats != list(range(1, expected + 1)):
+            continue
+        candidates.append((key, float(frame["_valid_mcc"].mean()), frame))
+    if not candidates:
+        return pd.DataFrame(columns=df.columns)
+
+    selected_frames = []
+    cells = sorted({(key[0], key[1]) for key, _, _ in candidates})
+    for architecture, support in cells:
+        eligible = [
+            item for item in candidates
+            if item[0][0] == architecture and item[0][1] == support
+        ]
+        _, mean_score, winner_frame = max(eligible, key=lambda item: item[1])
+        winner_frame = winner_frame.copy()
+        scores = winner_frame.sort_values("Repeat")["_valid_mcc"].astype(float).tolist()
+        winner_frame["Repeat Valid MCC mean"] = mean_score
+        winner_frame["Repeat Valid MCC array"] = [scores] * len(winner_frame)
+        winner_frame["Repeat Valid MCC sample SD"] = float(np.std(scores, ddof=1))
+        selected_frames.append(winner_frame)
+
+    return (
+        pd.concat(selected_frames, ignore_index=True)
+        .sort_values(["Architecture", "Support", "Repeat"])
+        .drop(columns=["_valid_mcc"], errors="ignore")
+        .reset_index(drop=True)
+    )
+
+
+def _load_existing_heads(
+    ctx,
+    top_n,
+    aggregate_all: bool = False,
+    models_df: pd.DataFrame | None = None,
+):
+    supplied_models = models_df is not None
+    if models_df is None:
+        models_df = _load_top_models(ctx, top_n=int(top_n), aggregate_all=aggregate_all)
     if models_df is None:
         models_df = pd.DataFrame()
     if not models_df.empty:
@@ -456,7 +1226,11 @@ def _load_existing_heads(ctx, top_n):
         else:
             models_df = pd.DataFrame()
     try:
-        current_row = _current_sidebar_model_row(ctx, int(getattr(ctx.args, "n_aug", 0) or 0))
+        current_row = (
+            {}
+            if aggregate_all or supplied_models
+            else _current_sidebar_model_row(ctx, int(getattr(ctx.args, "n_aug", 0) or 0))
+        )
         current_key = (
             current_row.get("Model ID") or current_row.get("id") or current_row.get("model_id"),
             current_row.get("Log Path") or current_row.get("log_path"),
@@ -481,6 +1255,16 @@ def _load_existing_heads(ctx, top_n):
 
     for _, row in models_df.iterrows():
         model_row = row.to_dict()
+        try:
+            original_args = args_from_model_row(ctx.args, model_row)
+        except Exception:
+            original_args = ctx.args
+        original_row = _original_model_head_row(model_row, model_args=original_args)
+        if not (
+            _is_blank_value(original_row.get("Valid MCC"))
+            and _is_blank_value(original_row.get("Valid AUC"))
+        ):
+            all_rows.append(original_row)
         rows, err = _get_heads_for_model(ctx.args, model_row)
 
         all_rows.extend(rows)
@@ -490,6 +1274,7 @@ def _load_existing_heads(ctx, top_n):
                 {
                     "Model ID": model_row.get("Model ID") or model_row.get("id"),
                     "Model": model_row.get("Model Name") or model_row.get("model_name"),
+                    "Architecture": _architecture_from_model_row(model_row, ctx.args),
                     "Error": err,
                 }
             )
@@ -566,6 +1351,73 @@ def _render_metric_row(heads_df):
     c2.metric("Classifier heads", n_heads)
     c3.metric("Best Valid MCC", "—" if pd.isna(best_valid_mcc) else f"{best_valid_mcc:.4f}")
     c4.metric("Top head", best_family)
+
+
+def _render_cross_validated_metric_row(heads_df: pd.DataFrame) -> None:
+    """Render procedure-level metrics without treating folds as standalone models."""
+    winners = _cross_validation_head_winners(heads_df, "Valid MCC")
+    if winners.empty:
+        c1, c2 = st.columns(2)
+        c1.metric("Saved classifier heads", 0 if heads_df is None else len(heads_df))
+        c2.metric("Complete fold evaluations", 0)
+        return
+    summary = _cross_validated_head_summary(winners)
+    valid_means = pd.to_numeric(summary.get("Valid MCC mean"), errors="coerce")
+    best_mean = valid_means.max() if valid_means is not None else np.nan
+    top_head = "—"
+    if "Head" in winners:
+        counts = winners["Head"].dropna().astype(str).value_counts()
+        if not counts.empty:
+            top_head = counts.index[0]
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Aggregate conditions", len(summary))
+    c2.metric("Fold evaluations", len(winners))
+    c3.metric("Best mean Valid MCC", "—" if pd.isna(best_mean) else f"{best_mean:.4f}")
+    c4.metric("Most selected head", top_head)
+
+
+def _render_cross_validated_charts(heads_df: pd.DataFrame) -> None:
+    """Render the former visual summary at aggregate condition/fold level."""
+    winners = _cross_validation_head_winners(heads_df, "Valid MCC")
+    if winners.empty:
+        st.info(
+            "Saved heads are available, but their repeat/fold provenance could not yet be "
+            "resolved. Reload after provenance recovery or use the recomputation controls below."
+        )
+        return
+    summary = _cross_validated_head_summary(winners)
+    st.subheader("Visual summaries")
+    if "Valid MCC mean" in summary:
+        plot_df = summary[["Condition", "Valid MCC mean"]].dropna().copy()
+        if not plot_df.empty:
+            st.markdown("#### Mean validation MCC by aggregate condition")
+            st.bar_chart(plot_df.set_index("Condition"))
+
+    if "Classifier" in winners and "Valid MCC" in winners:
+        family_rows = []
+        for classifier, frame in winners.groupby("Classifier", sort=True):
+            values = pd.to_numeric(frame["Valid MCC"], errors="coerce").dropna().astype(float).tolist()
+            family_rows.append(
+                {
+                    "Classifier": classifier,
+                    "Fold evaluations": len(values),
+                    "Valid MCC mean": float(np.mean(values)) if values else np.nan,
+                    "Valid MCC sample SD": (
+                        float(np.std(values, ddof=1)) if len(values) > 1 else np.nan
+                    ),
+                    "Valid MCC array": values,
+                }
+            )
+        family_df = pd.DataFrame(family_rows).sort_values(
+            "Valid MCC mean", ascending=False, na_position="last"
+        )
+        if not family_df.empty:
+            st.markdown("#### Classifier families across selected folds")
+            st.bar_chart(family_df.set_index("Classifier")["Valid MCC mean"])
+            st.dataframe(_arrow_safe_dataframe(family_df), use_container_width=True, hide_index=True)
+
+    st.markdown("#### Aggregate condition comparison")
+    st.dataframe(_arrow_safe_dataframe(summary), use_container_width=True, hide_index=True)
 
 
 def _render_charts(heads_df):
@@ -712,7 +1564,13 @@ def _render_confusion_matrix_table(matrix, labels, title: str, accuracy=None, mc
     ax.set_yticklabels(labels)
     ax.set_xlabel("Predicted label")
     ax.set_ylabel("True label")
-    ax.set_title(f"{title} confusion matrix")
+
+    acc_text = _metric_display(accuracy)
+    mcc_text = _metric_display(mcc)
+    ax.set_title(
+        f"{title} confusion matrix\n"
+        f"ACC = {acc_text}   |   MCC = {mcc_text}"
+    )
     for i in range(arr.shape[0]):
         for j in range(arr.shape[1]):
             color = "white" if normalized[i, j] > 0.5 else "black"
@@ -721,6 +1579,456 @@ def _render_confusion_matrix_table(matrix, labels, title: str, accuracy=None, mc
     fig.tight_layout()
     st.pyplot(fig, use_container_width=True)
     plt.close(fig)
+
+
+
+def _roc_available(fpr, tpr) -> bool:
+    try:
+        fpr_arr = np.asarray(fpr, dtype=float).reshape(-1)
+        tpr_arr = np.asarray(tpr, dtype=float).reshape(-1)
+        return (
+            fpr_arr.size >= 2
+            and fpr_arr.size == tpr_arr.size
+            and np.isfinite(fpr_arr).all()
+            and np.isfinite(tpr_arr).all()
+        )
+    except Exception:
+        return False
+
+
+def _render_roc_curve(fpr, tpr, title: str, auc_value=None) -> None:
+    """Render a cached ROC curve and its AUC."""
+    auc_numeric = _safe_float(auc_value)
+
+    if not _roc_available(fpr, tpr):
+        if auc_numeric is not None:
+            st.metric(f"{title} AUC", f"{auc_numeric:.4f}")
+        st.info(
+            f"{title} ROC curve is not stored for this cache row. "
+            "Retrain/recalculate this classifier head to populate it."
+        )
+        return
+
+    fpr_arr = np.asarray(fpr, dtype=float).reshape(-1)
+    tpr_arr = np.asarray(tpr, dtype=float).reshape(-1)
+
+    # Compute the AUC of the curve actually being displayed. This is useful
+    # for detecting stale/mismatched cached ROC coordinates.
+    try:
+        displayed_auc = float(np.trapz(tpr_arr, fpr_arr))
+    except Exception:
+        displayed_auc = None
+
+    fig, ax = plt.subplots(figsize=(4.8, 4.0))
+
+    # Draw chance first and behind the ROC curve so it can never hide it.
+    ax.plot(
+        [0, 1],
+        [0, 1],
+        linestyle="--",
+        linewidth=1.5,
+        alpha=0.9,
+        color="orange",
+        label="Chance",
+        zorder=1,
+    )
+
+    if auc_numeric is not None and displayed_auc is not None:
+        curve_label = f"ROC (stored AUC={auc_numeric:.4f}, curve AUC={displayed_auc:.4f})"
+    elif auc_numeric is not None:
+        curve_label = f"ROC (AUC={auc_numeric:.4f})"
+    elif displayed_auc is not None:
+        curve_label = f"ROC (AUC={displayed_auc:.4f})"
+    else:
+        curve_label = "ROC"
+
+    ax.plot(
+        fpr_arr,
+        tpr_arr,
+        linewidth=3.0,
+        color="blue",
+        label=curve_label,
+        zorder=3,
+    )
+
+    ax.set_xlim(0.0, 1.0)
+    ax.set_ylim(0.0, 1.05)
+    ax.set_xlabel("False Positive Rate")
+    ax.set_ylabel("True Positive Rate")
+
+    if auc_numeric is not None and displayed_auc is not None:
+        ax.set_title(
+            f"{title} ROC — stored AUC {auc_numeric:.4f} / curve AUC {displayed_auc:.4f}"
+        )
+    elif auc_numeric is not None:
+        ax.set_title(f"{title} ROC — AUC {auc_numeric:.4f}")
+    elif displayed_auc is not None:
+        ax.set_title(f"{title} ROC — AUC {displayed_auc:.4f}")
+    else:
+        ax.set_title(f"{title} ROC")
+
+    ax.legend(loc="lower right")
+    fig.tight_layout()
+    st.pyplot(fig, use_container_width=True)
+    plt.close(fig)
+
+
+def _render_prediction_file(split: str, log_path) -> None:
+    split = str(split or "").strip().lower()
+    label = split.title()
+
+    if _is_blank_value(log_path):
+        st.caption(f"{label}: no model log path available.")
+        return
+
+    log_path = str(log_path).strip()
+    try:
+        csv_path = _resolve_split_predictions_csv(log_path, split)
+    except Exception:
+        csv_path = None
+
+    if not csv_path or not os.path.isfile(csv_path):
+        st.caption(f"{label}: no saved {split}_predictions.csv found.")
+        return
+
+    abs_path = os.path.abspath(csv_path)
+    st.markdown(f"**{label} predictions**")
+    st.code(abs_path, language=None)
+
+    try:
+        csv_bytes = Path(csv_path).read_bytes()
+        st.download_button(
+            f"Download {label} predictions CSV",
+            data=csv_bytes,
+            file_name=os.path.basename(csv_path),
+            mime="text/csv",
+            key=f"learned_embedding_download_{split}_{abs(hash(abs_path))}",
+            use_container_width=True,
+        )
+    except Exception as exc:
+        st.caption(f"Could not prepare download: {exc}")
+
+    try:
+        preview = pd.read_csv(csv_path)
+        wanted = [
+            col for col in preview.columns
+            if col in {"name", "sample", "sample_id", "path", "label", "pred"}
+            or str(col).startswith("probs_")
+        ]
+        if wanted:
+            preview = preview[wanted]
+        with st.expander(f"Preview {label} predictions"):
+            st.dataframe(preview.head(200), use_container_width=True)
+            st.caption(f"{len(preview):,} rows • {len(preview.columns)} displayed columns")
+    except Exception as exc:
+        st.caption(f"Could not preview CSV: {exc}")
+
+
+def _render_prediction_files_for_head(row) -> None:
+    log_path = _first_nonblank(
+        row.get("Artifact Log Path"),
+        row.get("Best Model Dir"),
+        row.get("Source Run Path"),
+        row.get("Log Path"),
+        row.get("log_path"),
+    )
+
+    st.subheader("Predictions & probabilities")
+    st.caption(
+        "Saved prediction artifacts for this model run. CSVs typically contain the "
+        "true label, predicted label, and probs_<class> probability columns."
+    )
+
+    valid_col, test_col = st.columns(2)
+    with valid_col:
+        _render_prediction_file("valid", log_path)
+    with test_col:
+        _render_prediction_file("test", log_path)
+
+
+def _confusion_matrix_head_rows(
+    heads_df: pd.DataFrame,
+    rank_metric: str = "Valid MCC",
+) -> pd.DataFrame:
+    """Return every scored head ordered by the requested validation metric."""
+    if heads_df is None or heads_df.empty:
+        return pd.DataFrame()
+
+    view_df = heads_df.copy()
+    if rank_metric in view_df.columns:
+        view_df["_valid_metric_sort"] = pd.to_numeric(
+            view_df[rank_metric], errors="coerce"
+        )
+        view_df = view_df.sort_values(
+            "_valid_metric_sort",
+            ascending=False,
+            na_position="last",
+            kind="stable",
+        ).drop(columns=["_valid_metric_sort"])
+    return view_df.reset_index(drop=True)
+
+
+def _confusion_matrix_model_rows(
+    heads_df: pd.DataFrame,
+    rank_metric: str = "Valid MCC",
+) -> pd.DataFrame:
+    """Return one row per model, ranked by that model's best scored head."""
+    ordered = _confusion_matrix_head_rows(heads_df, rank_metric)
+    if ordered.empty:
+        return ordered
+
+    model_key = "Model ID" if "Model ID" in ordered.columns else "Model"
+    return ordered.drop_duplicates(subset=[model_key], keep="first").reset_index(drop=True)
+
+
+def _cross_validation_head_winners(
+    heads_df: pd.DataFrame,
+    rank_metric: str = "Valid MCC",
+    expected_fold_ids=None,
+) -> pd.DataFrame:
+    """Select one validation-best candidate inside every comparable fold."""
+    ordered = _confusion_matrix_head_rows(heads_df, rank_metric)
+    if ordered.empty:
+        return ordered
+
+    ordered = ordered.copy()
+    ordered["_cv_repeat"] = ordered.apply(repeat_from_model_row, axis=1)
+    ordered["_cv_fold"] = ordered.apply(fold_from_model_row, axis=1)
+    ordered = ordered[
+        pd.to_numeric(ordered["_cv_repeat"], errors="coerce").notna()
+        & pd.to_numeric(ordered["_cv_fold"], errors="coerce").notna()
+    ].copy()
+    if ordered.empty:
+        return ordered
+    ordered["_cv_repeat"] = pd.to_numeric(ordered["_cv_repeat"], errors="coerce").astype(int)
+    ordered["_cv_fold"] = pd.to_numeric(ordered["_cv_fold"], errors="coerce").astype(int)
+
+    def _architecture(row) -> str:
+        return str(_first_nonblank(row.get("Architecture"), row.get("Model"), "Unknown"))
+
+    def _support(row) -> str:
+        label = support_label_from_model_row(row)
+        if label:
+            return str(label)
+        count = _first_nonblank(
+            row.get("Inference Train Samples"), row.get("N_Calibration"), row.get("n_calibration")
+        )
+        return f"n={count}" if count is not None else "unspecified"
+
+    ordered["_cv_architecture"] = ordered.apply(_architecture, axis=1)
+    ordered["_cv_support"] = ordered.apply(_support, axis=1)
+    ordered["_cv_task"] = ordered.get("Task", pd.Series("", index=ordered.index)).fillna("").astype(str)
+    condition = ["_cv_task", "_cv_architecture", "_cv_support"]
+    winners = ordered.drop_duplicates(
+        subset=condition + ["_cv_repeat", "_cv_fold"], keep="first"
+    ).copy()
+    # A selected model is a complete repeat array, not one checkpoint. New
+    # caches carry the array explicitly; legacy caches used a fixed R=5 name.
+    complete_keys = []
+    for key, frame in winners.groupby(condition, sort=False):
+        repeats = sorted(set(frame["_cv_repeat"].astype(int)))
+        fold_ids = list(zip(frame["_cv_repeat"].astype(int), frame["_cv_fold"].astype(int)))
+        arrays = []
+        for column in ("Repeat Valid MCC array", "Five-repeat Valid MCC array"):
+            if column in frame.columns:
+                arrays.extend(value for value in frame[column] if isinstance(value, (list, tuple)))
+        declared = expected_fold_ids
+        if declared is None and "Expected Fold IDs" in frame:
+            declarations = [value for value in frame["Expected Fold IDs"] if isinstance(value, (list, tuple))]
+            if declarations:
+                layouts = {tuple(sorted(tuple(map(int, pair)) for pair in value)) for value in declarations}
+                if len(layouts) != 1:
+                    continue
+                declared = next(iter(layouts))
+        if declared is None:
+            lengths = {len(value) for value in arrays}
+            if len(lengths) > 1:
+                continue
+            expected = next(iter(lengths)) if lengths else 5
+            declared = [(repeat, 1) for repeat in range(1, expected + 1)]
+        expected_ids = {tuple(map(int, pair)) for pair in declared}
+        if expected_ids and len(frame) == len(expected_ids) and set(fold_ids) == expected_ids:
+            complete_keys.append(key)
+    if not complete_keys:
+        return pd.DataFrame()
+    winners = winners[winners[condition].apply(tuple, axis=1).isin(complete_keys)].copy()
+    winners["_cv_condition"] = winners.apply(
+        lambda row: " | ".join(
+            part
+            for part in (
+                str(row["_cv_architecture"]),
+                f"support {row['_cv_support']}",
+                str(row["_cv_task"]),
+            )
+            if part.strip()
+        ),
+        axis=1,
+    )
+    return winners.reset_index(drop=True)
+
+
+def _has_cross_validated_heads(heads_df: pd.DataFrame) -> bool:
+    if heads_df is None or heads_df.empty:
+        return False
+    identities = set()
+    for _, row in heads_df.iterrows():
+        repeat = repeat_from_model_row(row)
+        fold = fold_from_model_row(row)
+        try:
+            if not pd.isna(repeat) and not pd.isna(fold):
+                identities.add((int(repeat), int(fold)))
+        except Exception:
+            continue
+    return len(identities) > 1
+
+
+def _aggregate_confusion_matrices(
+    rows: pd.DataFrame,
+    matrix_column: str,
+    labels_column: str,
+) -> Tuple[np.ndarray | None, List[str], int]:
+    """Sum compatible held-out confusion matrices after fold-level selection."""
+    total = None
+    canonical_labels: List[str] = []
+    used = 0
+    for _, row in rows.iterrows():
+        value = row.get(matrix_column)
+        if not _matrix_available(value):
+            continue
+        matrix = np.asarray(value, dtype=int)
+        labels_value = row.get(labels_column)
+        labels = list(labels_value) if isinstance(labels_value, (list, tuple, np.ndarray)) else []
+        if len(labels) != matrix.shape[0]:
+            labels = [str(index) for index in range(matrix.shape[0])]
+        labels = [str(label) for label in labels]
+        if total is None:
+            canonical_labels = labels
+            total = np.zeros_like(matrix, dtype=int)
+        if set(labels) != set(canonical_labels) or matrix.shape != total.shape:
+            continue
+        order = [labels.index(label) for label in canonical_labels]
+        total += matrix[np.ix_(order, order)]
+        used += 1
+    return total, canonical_labels, used
+
+
+def _metrics_from_confusion_matrix(matrix) -> Tuple[float | None, float | None]:
+    if not _matrix_available(matrix):
+        return None, None
+    array = np.asarray(matrix, dtype=int)
+    total = int(array.sum())
+    if total <= 0:
+        return None, None
+    truth: List[int] = []
+    predictions: List[int] = []
+    for true_index in range(array.shape[0]):
+        for predicted_index in range(array.shape[1]):
+            count = int(array[true_index, predicted_index])
+            truth.extend([true_index] * count)
+            predictions.extend([predicted_index] * count)
+    return float(np.trace(array) / total), float(matthews_corrcoef(truth, predictions))
+
+
+def _cross_validated_head_summary(winners: pd.DataFrame) -> pd.DataFrame:
+    rows: List[Dict[str, Any]] = []
+    if winners is None or winners.empty:
+        return pd.DataFrame()
+    metric_columns = [
+        "Valid MCC", "Test MCC", "Valid AUC", "Test AUC",
+        "Valid Sensitivity", "Test Sensitivity",
+        "Valid Specificity", "Test Specificity",
+        "Valid Accuracy", "Test Accuracy",
+    ]
+    for condition, frame in winners.groupby("_cv_condition", sort=True):
+        ordered = frame.sort_values(["_cv_repeat", "_cv_fold"])
+        row: Dict[str, Any] = {
+            "Condition": condition,
+            "Fold evaluations": len(ordered),
+            "Fold IDs": [
+                f"R{int(repeat)}F{int(fold)}"
+                for repeat, fold in ordered[["_cv_repeat", "_cv_fold"]].itertuples(
+                    index=False, name=None
+                )
+            ],
+        }
+        heads = ordered.get("Head", pd.Series("Unknown", index=ordered.index)).fillna("Unknown").astype(str)
+        origins = ordered.get(
+            "Head Origin", pd.Series("Saved/recalculated head", index=ordered.index)
+        ).fillna("Saved/recalculated head").astype(str)
+        row["Selected head names"] = sorted(set(heads.tolist()))
+        row["Head by fold"] = [
+            f"R{int(repeat)}F{int(fold)}: {head} [{origin}]"
+            for repeat, fold, head, origin in zip(
+                ordered["_cv_repeat"], ordered["_cv_fold"], heads, origins
+            )
+        ]
+        for column in metric_columns:
+            if column not in ordered:
+                continue
+            values = pd.to_numeric(ordered[column], errors="coerce").dropna().astype(float).tolist()
+            row[f"{column} mean"] = float(np.mean(values)) if values else np.nan
+            row[f"{column} sample SD"] = (
+                float(np.std(values, ddof=1)) if len(values) > 1 else np.nan
+            )
+            row[f"{column} array"] = values
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def _render_cross_validated_head_results(heads_df: pd.DataFrame) -> None:
+    st.subheader("Cross-validated classifier-head results")
+    st.caption(
+        "One candidate is selected independently inside each fold using validation only. "
+        "Fold checkpoints are not presented as standalone models; arrays, mean, and sample "
+        "SD summarize the complete training procedure. Confusion matrices sum all selected "
+        "held-out fold predictions within the chosen comparable condition."
+    )
+    rank_metric = st.radio(
+        "Select independently within each fold by",
+        ["Valid MCC", "Valid AUC"],
+        horizontal=True,
+        key="learned_embedding_cv_rank_metric",
+    )
+    winners = _cross_validation_head_winners(heads_df, rank_metric)
+    if winners.empty:
+        st.warning(
+            "No aggregate repeat/fold result can be formed from the currently loaded rows. "
+            f"The {0 if heads_df is None else len(heads_df)} saved head rows have not been "
+            "deleted: use Reload above to recover their provenance, adjust the filters, or "
+            "use the unchanged recomputation controls below."
+        )
+        return
+    summary = _cross_validated_head_summary(winners)
+    st.dataframe(_arrow_safe_dataframe(summary), use_container_width=True, hide_index=True)
+
+    conditions = summary["Condition"].astype(str).tolist()
+    selected = st.selectbox(
+        "Aggregate condition",
+        conditions,
+        key="learned_embedding_cv_condition",
+    )
+    selected_rows = winners[winners["_cv_condition"].eq(selected)]
+    valid_matrix, valid_labels, valid_count = _aggregate_confusion_matrices(
+        selected_rows, "Valid Confusion Matrix", "Valid Confusion Labels"
+    )
+    test_matrix, test_labels, test_count = _aggregate_confusion_matrices(
+        selected_rows, "Test Confusion Matrix", "Test Confusion Labels"
+    )
+    valid_accuracy, valid_mcc = _metrics_from_confusion_matrix(valid_matrix)
+    test_accuracy, test_mcc = _metrics_from_confusion_matrix(test_matrix)
+    st.caption(
+        f"Matrices aggregate {valid_count} validation-fold and {test_count} test-fold "
+        "confusion matrices; cells are summed prediction counts, not averaged values."
+    )
+    valid_col, test_col = st.columns(2)
+    with valid_col:
+        _render_confusion_matrix_table(
+            valid_matrix, valid_labels, "Aggregate valid", valid_accuracy, valid_mcc
+        )
+    with test_col:
+        _render_confusion_matrix_table(
+            test_matrix, test_labels, "Aggregate test", test_accuracy, test_mcc
+        )
 
 
 def _render_head_confusion_matrices(heads_df: pd.DataFrame) -> None:
@@ -734,29 +2042,66 @@ def _render_head_confusion_matrices(heads_df: pd.DataFrame) -> None:
     if not has_matrix:
         return
 
+    if _has_cross_validated_heads(heads_df):
+        _render_cross_validated_head_results(heads_df)
+        return
+
     st.subheader("Valid/Test confusion matrices")
     st.caption("Matrices are stored from classifier-head scoring; older cache rows may need retraining/recalculation before matrices appear.")
 
-    view_df = heads_df.copy().reset_index(drop=True)
-    def _label(row):
+    rank_metric = st.radio(
+        "Order models and heads by",
+        ["Valid MCC", "Valid AUC"],
+        horizontal=True,
+        key="learned_embedding_confusion_rank_metric",
+    )
+    view_df = _confusion_matrix_head_rows(heads_df, rank_metric)
+    model_df = _confusion_matrix_model_rows(view_df, rank_metric)
+    model_key = "Model ID" if "Model ID" in view_df.columns else "Model"
+    metric_label = "valid MCC" if rank_metric == "Valid MCC" else "valid AUC"
+
+    def _model_label(row):
         bits = [
-            f"Model {row.get('Model ID', '—')}",
+            f"Model {row.get(model_key, '—')}",
             str(row.get("Model", "")),
-            f"n_aug={row.get('N Aug', '—')}",
-            str(row.get("Head", row.get("Config", ""))),
-            f"valid MCC={_metric_display(row.get('Valid MCC'))}",
-            f"test MCC={_metric_display(row.get('Test MCC'))}",
+            f"best {metric_label}={_metric_display(row.get(rank_metric))}",
         ]
         return " | ".join([b for b in bits if str(b).strip()])
 
-    labels = [_label(row) for _, row in view_df.iterrows()]
+    model_options = model_df[model_key].tolist()
+    model_labels = {
+        row.get(model_key): _model_label(row) for _, row in model_df.iterrows()
+    }
+    selected_model = st.selectbox(
+        "Model to inspect",
+        model_options,
+        index=0,
+        format_func=lambda value: model_labels.get(value, str(value)),
+        key="learned_embedding_confusion_model_select",
+    )
+    model_heads = view_df[view_df[model_key] == selected_model].reset_index(drop=True)
+
+    def _head_label(row):
+        bits = [
+            str(row.get("Head", row.get("Config", ""))),
+            f"n_aug={row.get('N Aug', '—')}",
+            f"valid MCC={_metric_display(row.get('Valid MCC'))}",
+            f"valid AUC={_metric_display(row.get('Valid AUC'))}",
+            f"test MCC={_metric_display(row.get('Test MCC'))}",
+            f"test AUC={_metric_display(row.get('Test AUC'))}",
+        ]
+        return " | ".join([b for b in bits if str(b).strip()])
+
+    labels = [_head_label(row) for _, row in model_heads.iterrows()]
     selected_label = st.selectbox(
         "Head to inspect",
         labels,
         index=0,
         key="learned_embedding_confusion_head_select",
     )
-    row = view_df.iloc[labels.index(selected_label)]
+    row = model_heads.iloc[labels.index(selected_label)]
+
+    _render_prediction_files_for_head(row)
 
     valid_col, test_col = st.columns(2)
     with valid_col:
@@ -776,6 +2121,30 @@ def _render_head_confusion_matrices(heads_df: pd.DataFrame) -> None:
             mcc=row.get("Test MCC"),
         )
 
+    st.subheader("Valid/Test ROC curves")
+    st.caption(
+        "ROC coordinates are stored from classifier-head scoring; older cache rows "
+        "may need retraining/recalculation before curves appear."
+    )
+
+    valid_roc_col, test_roc_col = st.columns(2)
+    with valid_roc_col:
+        _render_roc_curve(
+            row.get("Valid ROC FPR"),
+            row.get("Valid ROC TPR"),
+            "Valid",
+            auc_value=row.get("Valid AUC"),
+        )
+
+    with test_roc_col:
+        _render_roc_curve(
+            row.get("Test ROC FPR"),
+            row.get("Test ROC TPR"),
+            "Test",
+            auc_value=row.get("Test AUC"),
+        )
+
+
 def _render_head_tables(heads_df):
     if heads_df is None or len(heads_df) == 0:
         st.warning(
@@ -791,9 +2160,14 @@ def _render_head_tables(heads_df):
         display_df["N Classes"] = display_df["Task"].apply(lambda task: len(labels_for_task(task)))
         display_df["Labels"] = display_df["Task"].apply(lambda task: ", ".join(labels_for_task(task)))
 
+    if _has_cross_validated_heads(display_df):
+        _render_cross_validated_head_results(display_df)
+        return
+
     display_cols = [
         "Model ID",
         "Model",
+        "Architecture",
         "Inference Train Samples",
         "Task",
         "N Classes",
@@ -843,6 +2217,7 @@ def _render_head_tables(heads_df):
         best_cols = [
             "Model ID",
             "Model",
+            "Architecture",
             "Inference Train Samples",
             "Task",
             "N Classes",
@@ -871,7 +2246,9 @@ def _render_head_tables(heads_df):
 
         st.dataframe(best[best_cols], use_container_width=True)
 
-    _render_head_confusion_matrices(best if len(best) > 0 else display_df)
+    # Inspection must expose every scored head, not only the validation-best
+    # head selected for each model in the summary table above.
+    _render_head_confusion_matrices(display_df)
 
 
 def _render_training_dataset_filter(df: pd.DataFrame) -> pd.DataFrame:
@@ -1119,6 +2496,110 @@ def _confusion_matrix_metrics(y_true, y_pred, class_names=None, prefix: str | No
         return {}
 
 
+
+def _roc_curve_metrics(
+    y_true,
+    scores,
+    classes=None,
+    prefix: str | None = None,
+) -> Dict[str, Any]:
+    """Return ROC coordinates for binary or macro-average multiclass scoring."""
+    if not prefix or scores is None:
+        return {}
+
+    try:
+        y_arr = np.asarray(y_true)
+        score_arr = np.asarray(scores, dtype=float)
+        if score_arr.size == 0:
+            return {}
+
+        unique_y = np.asarray(sorted(np.unique(y_arr).tolist()))
+        if len(unique_y) < 2:
+            return {}
+
+        prefix_key = str(prefix).strip().lower()
+
+        # Binary classifier exposing one decision score.
+        if score_arr.ndim == 1:
+            if len(unique_y) != 2:
+                return {}
+            positive = unique_y[1]
+            y_binary = (y_arr == positive).astype(int)
+            fpr, tpr, _ = roc_curve(y_binary, score_arr.reshape(-1))
+            return {
+                f"{prefix_key}_roc_fpr": fpr.tolist(),
+                f"{prefix_key}_roc_tpr": tpr.tolist(),
+            }
+
+        if score_arr.ndim != 2:
+            return {}
+
+        if classes is None or len(classes) != score_arr.shape[1]:
+            class_arr = np.arange(score_arr.shape[1])
+        else:
+            class_arr = np.asarray(classes)
+
+        present_classes = np.asarray(
+            [c for c in class_arr if c in set(unique_y.tolist())]
+        )
+        if len(present_classes) < 2:
+            return {}
+
+        keep_rows = np.isin(y_arr, present_classes)
+        if keep_rows.sum() == 0:
+            return {}
+
+        y_subset = y_arr[keep_rows]
+        col_idx = [
+            int(np.where(class_arr == c)[0][0])
+            for c in present_classes
+        ]
+        score_subset = score_arr[keep_rows][:, col_idx]
+
+        # Binary two-column scores.
+        if len(present_classes) == 2:
+            positive = present_classes[1]
+            y_binary = (y_subset == positive).astype(int)
+            if len(np.unique(y_binary)) < 2:
+                return {}
+            fpr, tpr, _ = roc_curve(y_binary, score_subset[:, 1])
+            return {
+                f"{prefix_key}_roc_fpr": fpr.tolist(),
+                f"{prefix_key}_roc_tpr": tpr.tolist(),
+            }
+
+        # Multiclass: macro-average one-vs-rest ROC.
+        score_subset = _normalize_auc_scores(score_subset)
+        curves = []
+        all_fpr = []
+
+        for class_idx, class_value in enumerate(present_classes):
+            y_binary = (y_subset == class_value).astype(int)
+            if len(np.unique(y_binary)) < 2:
+                continue
+            fpr, tpr, _ = roc_curve(
+                y_binary,
+                score_subset[:, class_idx],
+            )
+            curves.append((fpr, tpr))
+            all_fpr.append(fpr)
+
+        if not curves:
+            return {}
+
+        macro_fpr = np.unique(np.concatenate(all_fpr))
+        macro_tpr = np.zeros_like(macro_fpr, dtype=float)
+        for fpr, tpr in curves:
+            macro_tpr += np.interp(macro_fpr, fpr, tpr)
+        macro_tpr /= len(curves)
+
+        return {
+            f"{prefix_key}_roc_fpr": macro_fpr.tolist(),
+            f"{prefix_key}_roc_tpr": macro_tpr.tolist(),
+        }
+    except Exception:
+        return {}
+
 def _prediction_metrics(y_true, y_pred, scores=None, classes=None, class_names=None, prefix: str | None = None) -> Dict[str, float]:
     try:
         mcc = _evaluate_mcc(y_true, y_pred)
@@ -1139,6 +2620,7 @@ def _prediction_metrics(y_true, y_pred, scores=None, classes=None, class_names=N
     }
     out.update(_per_class_metrics(y_true, y_pred, class_names=class_names, prefix=prefix))
     out.update(_confusion_matrix_metrics(y_true, y_pred, class_names=class_names, prefix=prefix))
+    out.update(_roc_curve_metrics(y_true, scores, classes=classes, prefix=prefix))
     return out
 
 
@@ -1251,13 +2733,32 @@ def _baseline_models(random_state: int = 1):
             n_estimators=200,
             max_depth=None,
             random_state=random_state,
-            n_jobs=-1,
+            # Model/repeat jobs are already parallel. Letting every forest use
+            # every core creates severe nested oversubscription.
+            n_jobs=1,
         ),
         "gradient_boosting": GradientBoostingClassifier(random_state=random_state),
         "decision_tree": DecisionTreeClassifier(random_state=random_state),
         "lda": LinearDiscriminantAnalysis(),
         "qda": QuadraticDiscriminantAnalysis(),
     }
+
+
+def _embedding_view(X, view: str):
+    """Return a numerically safe raw or row-wise unit-norm embedding matrix."""
+    arr = np.asarray(X)
+    view = str(view or "raw").strip().lower()
+    if view == "raw":
+        return arr
+    if view == "l2":
+        arr = np.asarray(arr, dtype=np.float32)
+        norms = np.linalg.norm(arr, ord=2, axis=1, keepdims=True)
+        return arr / np.maximum(norms, np.finfo(np.float32).eps)
+    raise ValueError(f"Unknown embedding view: {view}")
+
+
+def _view_config(view: str, config):
+    return f"{str(view).lower()}::{config}"
 
 
 def _ensure_training_args(_args):
@@ -1288,6 +2789,13 @@ def _encode_splits_for_args(_args):
     _args = _ensure_training_args(_args)
 
     model, _, prototypes, _, _, data, unique_labels, unique_batches, _ = load_model_and_prototypes(_args)
+    source_log_path = str(getattr(_args, "log_path", "") or "").replace("\\", "/")
+    is_cnn_head = "cnn_mlp_compare" in source_log_path.split("/")
+    if is_cnn_head:
+        # TrainAE expects the embedding in output position zero.  Supervised
+        # CNNs return (class_logits, penultimate_features), so adapt the order;
+        # otherwise the derived CNN/head would be fitted on class logits.
+        model = _CNNFeatureAdapter(model)
 
     train = TrainAE(
         _args,
@@ -1433,6 +2941,10 @@ def _split_metric_fields(train_metrics, valid_metrics, test_metrics=None, all_me
         "valid_confusion_labels": valid_metrics.get("valid_confusion_labels"),
         "test_confusion_matrix": test_metrics.get("test_confusion_matrix"),
         "test_confusion_labels": test_metrics.get("test_confusion_labels"),
+        "valid_roc_fpr": valid_metrics.get("valid_roc_fpr"),
+        "valid_roc_tpr": valid_metrics.get("valid_roc_tpr"),
+        "test_roc_fpr": test_metrics.get("test_roc_fpr"),
+        "test_roc_tpr": test_metrics.get("test_roc_tpr"),
     }
     for source in (valid_metrics, test_metrics):
         for key, value in source.items():
@@ -1660,16 +3172,40 @@ def train_heads_for_args(
     include_baselines=True,
     overwrite_current_n_aug=True,
     progress_callback=None,
+    encoding_lock=None,
+    embedding_views=("raw",),
 ):
-    """Compute learned-embedding classifier heads and write the optimization cache."""
-    encoded = _encode_splits_for_args(_args)
+    """Compute all heads for one model/repeat.
+
+    Parallelism belongs *outside* this function: one worker owns one complete
+    model/repeat job.  Only the embedding stage is serialized with
+    ``encoding_lock`` so that several workers do not load/run CUDA models at
+    the same time. Once embeddings are ready, the worker computes KNN,
+    prototypes and baselines sequentially while the next worker encodes.
+    """
+    # Report the GPU/embedding stage without touching Streamlit from this worker.
+    if progress_callback:
+        progress_callback({
+            "phase": "encoding",
+            "head": "Encoding embeddings",
+            "head_index": 0,
+            "total_heads": 0,
+            "heads_left": 0,
+            "n_aug": int(getattr(_args, "n_aug", 0) or 0),
+        })
+
+    if encoding_lock is None:
+        encoded = _encode_splits_for_args(_args)
+    else:
+        with encoding_lock:
+            encoded = _encode_splits_for_args(_args)
     encoded_artifact_paths = _save_encoded_splits_for_inference(_args, encoded)
 
-    X_train = encoded["train"]["X"]
+    X_train_raw = encoded["train"]["X"]
     y_train = encoded["train"]["y"]
-    X_valid = encoded["valid"]["X"]
+    X_valid_raw = encoded["valid"]["X"]
     y_valid = encoded["valid"]["y"]
-    X_test = encoded.get("test", {}).get("X")
+    X_test_raw = encoded.get("test", {}).get("X")
     y_test = encoded.get("test", {}).get("y")
     class_names = encoded.get("_class_names")
 
@@ -1677,6 +3213,7 @@ def train_heads_for_args(
         "knn": {},
         "prototypes": {},
         "baselines": {},
+        "embedding_views": {},
         "best_k": None,
         "best_config": None,
         "best_mcc": -1.0,
@@ -1692,14 +3229,24 @@ def train_heads_for_args(
         "train_encodings_path": next((p for p in encoded_artifact_paths if os.path.basename(p) == "train_encodings.npz"), None),
     }
 
-    total_heads = 0
+    selected_views = []
+    for view in embedding_views or ("raw",):
+        view = str(view).strip().lower()
+        if view in EMBEDDING_VIEW_LABELS and view not in selected_views:
+            selected_views.append(view)
+    if not selected_views:
+        selected_views = ["raw"]
+
+    heads_per_view = 0
     if include_knn:
-        total_heads += len(k_values)
+        heads_per_view += len(k_values)
     if include_prototypes:
-        total_heads += len(prototype_strategies) * len(prototype_components)
+        heads_per_view += len(prototype_strategies) * len(prototype_components)
     if include_baselines:
-        total_heads += len(baseline_names or _baseline_models())
+        heads_per_view += len(baseline_names or _baseline_models())
+    total_heads = heads_per_view * len(selected_views)
     head_index = 0
+    active_view = "raw"
 
     def on_head_start(head_label: str):
         nonlocal head_index
@@ -1707,7 +3254,8 @@ def train_heads_for_args(
         if progress_callback:
             progress_callback(
                 {
-                    "head": head_label,
+                    "phase": "heads",
+                    "head": f"{EMBEDDING_VIEW_LABELS.get(active_view, active_view)} · {head_label}",
                     "head_index": head_index,
                     "total_heads": max(total_heads, 1),
                     "heads_left": max(total_heads - head_index, 0),
@@ -1715,76 +3263,81 @@ def train_heads_for_args(
                 }
             )
 
-    if include_knn:
-        result["knn"] = _compute_knn_heads(
-            X_train,
-            y_train,
-            X_valid,
-            y_valid,
-            k_values,
-            X_test=X_test,
-            y_test=y_test,
-            on_head_start=on_head_start,
-            class_names=class_names,
-        )
+    winning_view = None
+    winning_config = None
+    winning_mcc = -1.0
+    for active_view in selected_views:
+        X_train = _embedding_view(X_train_raw, active_view)
+        X_valid = _embedding_view(X_valid_raw, active_view)
+        X_test = _embedding_view(X_test_raw, active_view) if X_test_raw is not None else None
+        view_result = {"knn": {}, "prototypes": {}, "baselines": {}}
 
-    if include_prototypes:
-        result["prototypes"] = _compute_prototype_heads(
-            X_train,
-            y_train,
-            X_valid,
-            y_valid,
-            strategies=prototype_strategies,
-            components=prototype_components,
-            X_test=X_test,
-            y_test=y_test,
-            on_head_start=on_head_start,
-            class_names=class_names,
-        )
+        if include_knn:
+            view_result["knn"] = _compute_knn_heads(
+                X_train, y_train, X_valid, y_valid, k_values,
+                X_test=X_test, y_test=y_test, on_head_start=on_head_start,
+                class_names=class_names,
+            )
+        if include_prototypes:
+            view_result["prototypes"] = _compute_prototype_heads(
+                X_train, y_train, X_valid, y_valid,
+                strategies=prototype_strategies, components=prototype_components,
+                X_test=X_test, y_test=y_test, on_head_start=on_head_start,
+                class_names=class_names,
+            )
+        if include_baselines:
+            view_result["baselines"] = _compute_baseline_heads(
+                X_train, y_train, X_valid, y_valid,
+                X_test=X_test, y_test=y_test, on_head_start=on_head_start,
+                class_names=class_names, baseline_names=baseline_names,
+            )
 
-    if include_baselines:
-        result["baselines"] = _compute_baseline_heads(
-            X_train,
-            y_train,
-            X_valid,
-            y_valid,
-            X_test=X_test,
-            y_test=y_test,
-            on_head_start=on_head_start,
-            class_names=class_names,
-            baseline_names=baseline_names,
-        )
+        view_best_config, view_best_mcc = _choose_best_config(view_result)
+        view_result["best_config"] = view_best_config
+        view_result["best_mcc"] = float(view_best_mcc) if view_best_config is not None else -1.0
+        view_result["best_head_metrics"] = _metrics_for_config(view_result, view_best_config)
+        result["embedding_views"][active_view] = view_result
+        if view_best_config is not None and float(view_best_mcc) > winning_mcc:
+            winning_view = active_view
+            winning_config = view_best_config
+            winning_mcc = float(view_best_mcc)
 
-    best_config, best_mcc = _choose_best_config(result)
+    winner = result["embedding_views"].get(winning_view, {})
+    result["knn"] = winner.get("knn", {})
+    result["prototypes"] = winner.get("prototypes", {})
+    result["baselines"] = winner.get("baselines", {})
+    result["embedding_view"] = winning_view
+    best_config = _view_config(winning_view, winning_config) if winning_config is not None else None
     result["best_k"] = best_config
     result["best_config"] = best_config
-    result["best_mcc"] = float(best_mcc) if best_config is not None else -1.0
+    result["best_mcc"] = winning_mcc if best_config is not None else -1.0
     result["best_valid_mcc"] = result["best_mcc"]
-    result["best_head_metrics"] = _metrics_for_config(result, best_config)
+    result["best_head_metrics"] = winner.get("best_head_metrics", {})
 
     n_aug = int(getattr(_args, "n_aug", 0) or 0)
     cache_path = get_optimization_cache_file_path(_args)
     os.makedirs(os.path.dirname(cache_path), exist_ok=True)
 
-    cache = {}
-    if os.path.exists(cache_path):
-        try:
-            with open(cache_path, "rb") as f:
-                old_cache = pickle.load(f)
-            if isinstance(old_cache, dict):
-                cache.update(old_cache)
-        except Exception:
-            pass
+    with _HEAD_CACHE_WRITE_LOCK:
+        cache = {}
+        if os.path.exists(cache_path):
+            try:
+                with open(cache_path, "rb") as f:
+                    old_cache = pickle.load(f)
+                if isinstance(old_cache, dict):
+                    cache.update(old_cache)
+            except Exception:
+                pass
 
-    if overwrite_current_n_aug or n_aug not in cache:
-        cache[n_aug] = result
-    else:
-        # Preserve old entry and put this one under a new numeric key.
-        new_key = max([int(k) for k in cache.keys() if str(k).isdigit()] + [n_aug]) + 1
-        cache[new_key] = result
+        if overwrite_current_n_aug or n_aug not in cache:
+            cache[n_aug] = result
+        else:
+            # Preserve old entry and put this one under a new numeric key.
+            new_key = max([int(k) for k in cache.keys() if str(k).isdigit()] + [n_aug]) + 1
+            cache[new_key] = result
 
-    with open(cache_path, "wb") as f:
-        pickle.dump(cache, f)
+        with open(cache_path, "wb") as f:
+            pickle.dump(cache, f)
 
     return result, cache_path
 
@@ -1797,9 +3350,19 @@ def _clear_existing_heads_cache():
 
 def _refresh_leaderboard_state_after_head_training(ctx) -> None:
     try:
-        from otitenet.app.pages.leaderboard import apply_active_top_models_selection, load_best_models_table, _update_model_number_map
+        from otitenet.app.pages.leaderboard import (
+            _update_model_number_map,
+            apply_active_top_models_selection,
+            clear_leaderboard_data_caches,
+            load_best_models_table,
+        )
 
         active_task = st.session_state.get("production_task") or getattr(ctx.args, "task", None)
+        # Head training updates the DB and CSV registries during the current
+        # Streamlit session.  Invalidate manifest discovery before rebuilding;
+        # otherwise the fraction summary may retain pre-training metrics for up
+        # to the cache TTL (five minutes).
+        clear_leaderboard_data_caches()
         leaderboard_df = load_best_models_table(ctx.cursor, task=active_task)
         leaderboard_df = apply_active_top_models_selection(leaderboard_df)
         _update_model_number_map(leaderboard_df)
@@ -2200,6 +3763,11 @@ def _result_summary_row(model_row, result, cache_path):
         "Status": "trained",
         "Model ID": model_id,
         "Model": model_name,
+        "Architecture": _architecture_from_model_row(model_row),
+        "Repeat": model_row.get("Repeat") if isinstance(model_row, dict) else None,
+        "Support": model_row.get("Support") if isinstance(model_row, dict) else None,
+        "Trial": model_row.get("_trial_index") if isinstance(model_row, dict) else None,
+        "Repeat Group": model_row.get("_experiment") if isinstance(model_row, dict) else None,
         "n_calibration": _first_nonblank(
             result.get("n_calibration"),
             model_row.get("n_calibration") if isinstance(model_row, dict) else None,
@@ -2242,15 +3810,17 @@ def _int_like_value(value) -> bool:
 
 
 def _load_n_aug_cache_entry(_args, n_aug: int) -> Tuple[Dict[str, Any] | None, str]:
-    cache_path = get_optimization_cache_file_path(_args)
-    if not os.path.exists(cache_path):
-        return None, cache_path
+    """Load an n_aug result only from this checkpoint's primary cache.
 
+    Parameter-derived legacy caches can alias several trials or CNN/MLP
+    variants, so they must never make a distinct checkpoint look finished.
+    """
+    cache_path = get_optimization_cache_file_path(_args)
     try:
-        with open(cache_path, "rb") as f:
-            cache = pickle.load(f)
+        with open(cache_path, "rb") as handle:
+            cache = pickle.load(handle)
     except Exception:
-        return None, cache_path
+        cache = {}
 
     if not isinstance(cache, dict):
         return None, cache_path
@@ -2268,6 +3838,7 @@ def _cache_summary_row(model_row, _args, n_aug: int, status: str) -> Dict[str, A
             "Status": "error_missing_cache_entry",
             "Model ID": model_row.get("Model ID") if isinstance(model_row, dict) else None,
             "Model": model_row.get("Model Name") if isinstance(model_row, dict) else getattr(_args, "model_name", None),
+            "Architecture": _architecture_from_model_row(model_row, _args),
             "N Aug": int(n_aug),
             "Best Config": None,
             "Best Head": None,
@@ -2282,20 +3853,74 @@ def _cache_summary_row(model_row, _args, n_aug: int, status: str) -> Dict[str, A
     return row
 
 
-def _cache_has_n_aug_entry(_args, n_aug: int) -> Tuple[bool, str]:
+def _cache_has_n_aug_entry(
+    _args,
+    n_aug: int,
+    *,
+    k_values,
+    prototype_strategies,
+    prototype_components,
+    baseline_names,
+    include_knn: bool,
+    include_prototypes: bool,
+    include_baselines: bool,
+    embedding_views=("raw",),
+) -> Tuple[bool, str]:
+    """Return True only when every currently requested head was attempted."""
     entry, cache_path = _load_n_aug_cache_entry(_args, n_aug)
-    if not entry:
+    if not isinstance(entry, dict) or not entry:
         return False, cache_path
+
+    try:
+        if int(entry.get("head_cache_version", 0)) < LEARNED_HEAD_CACHE_VERSION:
+            return False, cache_path
+    except Exception:
+        return False, cache_path
+
+    stored_views = entry.get("embedding_views", {}) or {}
+    for view in embedding_views or ("raw",):
+        view_entry = stored_views.get(str(view))
+        if not isinstance(view_entry, dict):
+            return False, cache_path
+        if include_knn:
+            available_k = {
+                int(item.get("k"))
+                for item in (view_entry.get("knn", {}).get("mcc_per_k", []) or [])
+                if isinstance(item, dict) and item.get("k") is not None
+            }
+            if not {int(value) for value in k_values}.issubset(available_k):
+                return False, cache_path
+
+        if include_prototypes:
+            stored_prototypes = view_entry.get("prototypes", {}) or {}
+            requested_components = {int(value) for value in prototype_components}
+            for strategy in prototype_strategies:
+                strategy_result = stored_prototypes.get(str(strategy), {}) or {}
+                available_components = {
+                    int(item.get("n_components"))
+                    for item in (strategy_result.get("per_components", []) or [])
+                    if isinstance(item, dict) and item.get("n_components") is not None
+                }
+                if not requested_components.issubset(available_components):
+                    return False, cache_path
+
+        if include_baselines:
+            available_baselines = set((view_entry.get("baselines", {}) or {}).keys())
+            if not {str(name) for name in baseline_names}.issubset(available_baselines):
+                return False, cache_path
+
+    best_config = entry.get("best_config")
+    if best_config is None:
+        best_config = entry.get("best_k")
+
     metrics = entry.get("best_head_metrics") or {}
-    has_complete_split_metrics = (
-        entry.get("best_config") is not None
-        and entry.get("head_cache_version") == LEARNED_HEAD_CACHE_VERSION
-        and _metric_present(metrics.get("valid_mcc"))
-        and _metric_present(metrics.get("valid_auc"))
-        and _metric_present(metrics.get("test_mcc"))
-        and _metric_present(metrics.get("test_auc"))
-    )
-    return bool(has_complete_split_metrics), cache_path
+    valid_mcc = None
+    if isinstance(metrics, dict):
+        valid_mcc = metrics.get("valid_mcc", metrics.get("mcc"))
+    if not _metric_present(valid_mcc):
+        valid_mcc = entry.get("best_valid_mcc", entry.get("best_mcc"))
+
+    return bool(best_config is not None and _metric_present(valid_mcc)), cache_path
 
 
 def _delete_n_aug_cache_entry(_args, n_aug: int) -> Tuple[bool, str]:
@@ -2502,6 +4127,10 @@ def _training_status_row(
         "Status": status,
         "Model ID": model_id,
         "Model": model_name,
+        "Repeat": model_row.get("Repeat") if isinstance(model_row, dict) else None,
+        "Support": model_row.get("Support") if isinstance(model_row, dict) else None,
+        "Trial": model_row.get("_trial_index") if isinstance(model_row, dict) else None,
+        "Repeat Group": model_row.get("_experiment") if isinstance(model_row, dict) else None,
         "n_calibration": _first_nonblank(
             model_row.get("n_calibration") if isinstance(model_row, dict) else None,
             model_row.get("N_Calibration") if isinstance(model_row, dict) else None,
@@ -2652,8 +4281,13 @@ def _display_training_results(payload: Dict[str, Any], replay: bool = False):
                 na_position="last",
             )
         trained_cols = [
+            "_experiment",
+            "_trial_index",
+            "Support",
+            "Repeat",
             "Model ID",
             "Model",
+            "Architecture",
             "Inference Train Samples",
             "n_calibration",
             "N Aug",
@@ -2671,7 +4305,60 @@ def _display_training_results(payload: Dict[str, Any], replay: bool = False):
             "Details",
         ]
         trained_cols = [c for c in trained_cols if c in trained_heads_df.columns]
+        st.markdown("**Per-repeat classifier-head results**")
         st.dataframe(_arrow_safe_dataframe(trained_heads_df[trained_cols]), use_container_width=True)
+
+        # One aggregate row per trained head configuration. Keep the raw repeat
+        # values visible so the mean cannot hide an unstable split.
+        group_candidates = [
+            "_experiment", "_trial_index", "Architecture", "Support",
+            "N Aug", "Classifier", "Head", "Config",
+        ]
+        group_cols = [column for column in group_candidates if column in trained_heads_df.columns]
+        metric_cols = [
+            column for column in ("Train MCC", "Valid MCC", "Test MCC")
+            if column in trained_heads_df.columns
+        ]
+        if "Repeat" in trained_heads_df.columns and group_cols and metric_cols:
+            aggregate_rows = []
+            excluded_partial = 0
+            for keys, frame in trained_heads_df.groupby(group_cols, dropna=False, sort=True):
+                keys = keys if isinstance(keys, tuple) else (keys,)
+                row = dict(zip(group_cols, keys))
+                repeats = pd.to_numeric(frame["Repeat"], errors="coerce").dropna().astype(int)
+                repeat_ids = sorted(repeats.unique().tolist())
+                arrays = []
+                for column in ("Repeat Valid MCC array", "Five-repeat Valid MCC array"):
+                    if column in frame.columns:
+                        arrays.extend(
+                            value for value in frame[column]
+                            if isinstance(value, (list, tuple, np.ndarray))
+                        )
+                expected = len(arrays[0]) if arrays else 5
+                expected_ids = list(range(1, expected + 1))
+                if repeat_ids != expected_ids:
+                    excluded_partial += 1
+                    continue
+                row["Repeat coverage"] = f"{expected}/{expected}"
+                row["Repeat IDs"] = repeat_ids
+                for metric in metric_cols:
+                    values = pd.to_numeric(frame[metric], errors="coerce").dropna().astype(float).tolist()
+                    row[f"{metric} mean"] = float(np.mean(values)) if values else np.nan
+                    row[f"{metric} sample SD"] = float(np.std(values, ddof=1)) if len(values) > 1 else np.nan
+                    row[f"{metric} array"] = values
+                aggregate_rows.append(row)
+            if aggregate_rows:
+                st.markdown("**Classifier-head results aggregated across repeats**")
+                st.dataframe(
+                    _arrow_safe_dataframe(pd.DataFrame(aggregate_rows)),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+            if excluded_partial:
+                st.caption(
+                    f"Excluded {excluded_partial} incomplete head configuration(s); "
+                    "aggregate results show complete repeat arrays only."
+                )
 
     if trained_head_errors:
         with st.expander("Trained-job heads that could not be reloaded"):
@@ -2709,8 +4396,21 @@ def _render_training_controls(ctx):
     st.caption(
         "This does not retrain the neural network. It freezes the selected embedding model, "
         "encodes train/valid samples, then fits KNN, prototype, and baseline classifier heads. "
+        "For a supervised CNN source, the derived model is CNN/head. "
         "Settings are batched: changing them does not rerun the page until you submit the form."
     )
+
+    best_repeat_target = "Best averaged repeated-holdout model arrays (all repeats)"
+    current_repeat_target = "Current sidebar model array (all repeats)"
+    bulk_repeat_target = "Top N model arrays in bulk (all repeats)"
+    target_migrations = {
+        "Best averaged repeated-holdout models (all 5 repeats)": best_repeat_target,
+        "Current sidebar model": current_repeat_target,
+        "Top N models in bulk": bulk_repeat_target,
+    }
+    prior_target = st.session_state.get("learned_train_target_v2")
+    if prior_target in target_migrations:
+        st.session_state["learned_train_target_v2"] = target_migrations[prior_target]
 
     with st.form("learned_embedding_training_settings_form", clear_on_submit=False):
         with st.expander("Training settings", expanded=True):
@@ -2719,15 +4419,23 @@ def _render_training_controls(ctx):
             with c1:
                 train_target = st.radio(
                     "What to train",
-                    ["Current sidebar model", "Top N models in bulk"],
+                    [
+                        best_repeat_target,
+                        current_repeat_target,
+                        bulk_repeat_target,
+                    ],
                     index=0,
-                    key="learned_train_target",
+                    key="learned_train_target_v2",
+                )
+                st.caption(
+                    "Every selected model is trained as its complete repeat array: "
+                    "5 completed scores means R1–R5; 10 means R1–R10."
                 )
                 bulk_all_models = st.checkbox(
                     "Bulk: all available models",
                     value=True,
                     key="learned_train_all_models",
-                    disabled=(train_target != "Top N models in bulk"),
+                    disabled=(train_target != bulk_repeat_target),
                 )
 
                 bulk_top_n = st.number_input(
@@ -2737,7 +4445,7 @@ def _render_training_controls(ctx):
                     value=20,
                     step=1,
                     key="learned_train_bulk_top_n",
-                    disabled=(train_target != "Top N models in bulk") or bulk_all_models,
+                    disabled=(train_target != bulk_repeat_target) or bulk_all_models,
                 )
 
             with c2:
@@ -2774,12 +4482,12 @@ def _render_training_controls(ctx):
                 include_prototypes = st.checkbox("Prototypes", value=True, key="learned_train_include_prototypes")
                 include_baselines = st.checkbox("Baselines", value=True, key="learned_train_include_baselines")
                 skip_existing = st.checkbox(
-                    "Skip existing n_aug cache entries",
+                    "Skip already computed models / n_aug",
                     value=True,
                     key="learned_train_skip_existing",
                     help=(
-                        "Use this to resume after an interrupted bulk run. "
-                        "Uncheck to recalculate and replace existing entries."
+                        "Skip a model/split/n_aug whenever usable classifier heads already exist, "
+                        "including entries from older compatible cache versions. Uncheck to recalculate them."
                     ),
                 )
 
@@ -2800,6 +4508,30 @@ def _render_training_controls(ctx):
                 key="learned_train_baseline_classifiers",
                 disabled=not include_baselines,
             )
+            embedding_views = st.multiselect(
+                "Embedding geometry",
+                list(EMBEDDING_VIEW_LABELS),
+                default=list(EMBEDDING_VIEW_LABELS),
+                format_func=lambda view: EMBEDDING_VIEW_LABELS[view],
+                key="learned_train_embedding_views",
+                help=(
+                    "Raw preserves embedding magnitude. L2 compares direction on the unit sphere, "
+                    "which matches ArcFace and cosine-loss geometry. Both views reuse the same CUDA encoding."
+                ),
+            )
+
+        parallel_jobs = st.number_input(
+            "Parallel model/repeat jobs",
+            min_value=1,
+            max_value=32,
+            value=10,
+            step=1,
+            key="learned_train_parallel_jobs",
+            help=(
+                "Parallelizes complete model/repeat jobs (R1, R2, ...), not individual heads. "
+                "Embedding/CUDA is serialized; after encoding, each worker computes all heads for its job."
+            ),
+        )
 
         run = st.form_submit_button(
             "🚀 Train / recalculate heads",
@@ -2821,6 +4553,7 @@ def _render_training_controls(ctx):
     proto_components = list(range(1, int(proto_max) + 1))
     prototype_strategies = prototype_strategies or ["mean"]
     selected_baselines = selected_baselines if include_baselines else []
+    embedding_views = embedding_views or ["raw"]
     n_aug_values = _parse_int_list(n_aug_text, default=[int(getattr(ctx.args, "n_aug", 0) or 0)])
     if not include_knn and not include_prototypes and not selected_baselines:
         st.error("Select at least one head family or one baseline classifier to train.")
@@ -2828,33 +4561,127 @@ def _render_training_controls(ctx):
 
     summary_rows = []
 
-    if train_target == "Current sidebar model":
+    def expand_to_repeats(selected_models: pd.DataFrame, label: str) -> pd.DataFrame:
+        all_models = _load_top_models(ctx, 99999, aggregate_all=True)
+        expanded = _expand_selected_models_to_complete_repeats(
+            selected_models, all_models,
+            st.session_state.get("production_task") or getattr(ctx.args, "task", None),
+        )
+        if expanded.empty:
+            st.error(
+                f"{label} could not be resolved to a complete repeated-holdout trial. "
+                "No partial/single-repeat training was started."
+            )
+        else:
+            st.caption(
+                f"{label}: expanded {len(selected_models)} selected row(s) to "
+                f"{len(expanded)} repeat checkpoint(s)."
+            )
+        return expanded
+
+    if train_target == current_repeat_target:
+        current_row = _current_sidebar_model_row(ctx, int(n_aug_values[0]))
+        repeat_models = expand_to_repeats(pd.DataFrame([current_row]), "Current sidebar model")
         jobs = []
-        for n_aug in n_aug_values:
-            row_with_aug = _current_sidebar_model_row(ctx, int(n_aug))
-            try:
-                model_args = args_from_model_row(ctx.args, row_with_aug)
-                model_args.n_aug = int(n_aug)
-                jobs.append((row_with_aug, model_args))
-            except Exception as e:
-                summary_rows.append(
-                    {
-                        "Status": "error_building_args",
-                        "Model ID": row_with_aug.get("Model ID"),
-                        "Model": row_with_aug.get("Model Name") or row_with_aug.get("model_name"),
-                        "N Aug": int(n_aug),
-                        "Best Config": None,
-                        "Best Head": None,
-                        "Best Valid MCC": None,
-                        "N train": None,
-                        "N valid": None,
-                        "Cache Path": f"ERROR while building args: {e}",
-                    }
+        for _, repeated_row in repeat_models.iterrows():
+            for n_aug in n_aug_values:
+                row_with_aug = repeated_row.to_dict()
+                row_with_aug["N_Aug"] = int(n_aug)
+                try:
+                    model_args = args_from_model_row(ctx.args, row_with_aug)
+                    model_args.n_aug = int(n_aug)
+                    jobs.append((row_with_aug, model_args))
+                except Exception as e:
+                    summary_rows.append(
+                        {
+                            "Status": "error_building_args",
+                            "Model ID": row_with_aug.get("Model ID"),
+                            "Model": row_with_aug.get("Model Name") or row_with_aug.get("model_name"),
+                            "N Aug": int(n_aug),
+                            "Best Config": None,
+                            "Best Head": None,
+                            "Best Valid MCC": None,
+                            "N train": None,
+                            "N valid": None,
+                            "Cache Path": f"ERROR while building args: {e}",
+                        }
+                    )
+    elif train_target == best_repeat_target:
+        top_models = _load_repeated_holdout_winners(ctx)
+        st.caption(
+            f"Selected {len(top_models)} repeat checkpoint(s). Complete shared Optuna trials "
+            "are ranked by mean validation MCC across their full repeat arrays; every checkpoint from each "
+            "winning architecture × support trial are trained as one stack."
+        )
+        if not top_models.empty:
+            preview_rows = []
+            for keys, frame in top_models.groupby(
+                ["Architecture", "Support", "_experiment", "_trial_index"], sort=True
+            ):
+                ordered = frame.sort_values("Repeat")
+                stored_scores = _first_nonblank(
+                    ordered.iloc[0].get("Repeat Valid MCC array"),
+                    ordered.iloc[0].get("Five-repeat Valid MCC array"),
                 )
+                scores = list(stored_scores) if isinstance(stored_scores, (list, tuple)) else (
+                    pd.to_numeric(ordered["Valid MCC"], errors="coerce").dropna().astype(float).tolist()
+                )
+                stored_mean = pd.to_numeric(
+                    pd.Series([_first_nonblank(
+                        ordered.iloc[0].get("Repeat Valid MCC mean"),
+                        ordered.iloc[0].get("Five-repeat Valid MCC mean"),
+                    )]), errors="coerce"
+                ).iloc[0]
+                preview_rows.append({
+                    "Architecture": keys[0],
+                    "Support": keys[1],
+                    "Trial": int(keys[3]),
+                    "Repeat coverage": f"{len(ordered)}/{len(scores)}",
+                    "Validation MCC mean": float(stored_mean) if not pd.isna(stored_mean) else (float(np.mean(scores)) if scores else np.nan),
+                    "Validation MCC sample SD": float(np.std(scores, ddof=1)) if len(scores) > 1 else np.nan,
+                    "Validation MCC array": scores,
+                    "Repeat IDs": ordered["Repeat"].astype(int).tolist(),
+                })
+            st.markdown("**Averaged winners carried forward from Best Models**")
+            st.dataframe(
+                _arrow_safe_dataframe(pd.DataFrame(preview_rows)),
+                use_container_width=True,
+                hide_index=True,
+            )
+        jobs = []
+        for _, row in top_models.iterrows():
+            row_dict = row.to_dict()
+            for n_aug in n_aug_values:
+                try:
+                    model_args = args_from_model_row(ctx.args, row_dict)
+                    model_args.n_aug = int(n_aug)
+                    row_with_aug = dict(row_dict)
+                    row_with_aug["N_Aug"] = int(n_aug)
+                    jobs.append((row_with_aug, model_args))
+                except Exception as e:
+                    summary_rows.append(
+                        {
+                            "Status": "error_building_args",
+                            "Model ID": row_dict.get("Model ID") or row_dict.get("id"),
+                            "Model": row_dict.get("Model Name") or row_dict.get("model_name"),
+                            "N Aug": int(n_aug),
+                            "Best Config": None,
+                            "Best Head": None,
+                            "Best Valid MCC": None,
+                            "N train": None,
+                            "N valid": None,
+                            "Cache Path": f"ERROR while building args: {e}",
+                        }
+                    )
     else:
         bulk_model_limit = 99999 if bulk_all_models else int(bulk_top_n)
         top_models = _load_top_models(ctx, bulk_model_limit)
-        st.caption(f"Bulk head training selected {len(top_models)} available model row(s).")
+        selected_count = len(top_models)
+        top_models = expand_to_repeats(top_models, "Bulk selection")
+        st.caption(
+            f"Bulk head training selected {selected_count} ranked row(s), resolving to "
+            f"{len(top_models)} complete repeat checkpoint row(s)."
+        )
         jobs = []
 
         for _, row in top_models.iterrows():
@@ -2911,30 +4738,146 @@ def _render_training_controls(ctx):
         stack_status.setdefault(key, "pending")
         stack_rows.setdefault(key, _stack_meta(model_row, model_args))
 
-    progress = st.progress(0)
+    # -------------------------------------------------------------
+    # Progress UI
+    # -------------------------------------------------------------
+    # A "learning" here means one classifier-head evaluation for one repeat.
+    # Example: 10 heads x 5 repeats = 50 learning units for that model/trial.
+    total_heads_per_job = 0
+    if include_knn:
+        total_heads_per_job += len(k_values)
+    if include_prototypes:
+        total_heads_per_job += len(prototype_strategies) * len(proto_components)
+    if include_baselines:
+        total_heads_per_job += len(selected_baselines or _baseline_models())
+    total_heads_per_job *= len(embedding_views)
+    total_heads_per_job = max(int(total_heads_per_job), 1)
+
+    def _progress_group_key(model_row, model_args):
+        """Group repeat checkpoints belonging to the same model/trial."""
+        if isinstance(model_row, dict):
+            experiment = _first_nonblank(model_row.get("_experiment"), model_row.get("exp ID"), model_row.get("exp_id"))
+            trial = _first_nonblank(model_row.get("_trial_index"), model_row.get("trial_index"), model_row.get("Trial"))
+            architecture = _first_nonblank(model_row.get("Architecture"), _architecture_from_model_row(model_row, model_args))
+            support = _first_nonblank(model_row.get("Support"), support_label_from_model_row(model_row))
+            n_aug = int(getattr(model_args, "n_aug", model_row.get("N_Aug", 0)) or 0)
+            if not _is_blank_value(experiment) and not _is_blank_value(trial):
+                return (str(experiment), str(trial), str(architecture), str(support), n_aug)
+            model_name = _first_nonblank(model_row.get("Model Name"), model_row.get("model_name"), getattr(model_args, "model_name", None))
+            return (str(model_name), str(architecture), str(support), n_aug)
+        return (str(getattr(model_args, "model_name", "model")), int(getattr(model_args, "n_aug", 0) or 0))
+
+    def _progress_group_label(model_row, model_args):
+        if isinstance(model_row, dict):
+            architecture = _first_nonblank(model_row.get("Architecture"), _architecture_from_model_row(model_row, model_args))
+            support = _first_nonblank(model_row.get("Support"), support_label_from_model_row(model_row))
+            trial = _first_nonblank(model_row.get("_trial_index"), model_row.get("trial_index"), model_row.get("Trial"))
+            model_number = _first_nonblank(model_row.get("#"), model_row.get("model_number"))
+            bits = []
+            if not _is_blank_value(model_number):
+                bits.append(f"Model #{model_number}")
+            if not _is_blank_value(architecture):
+                bits.append(str(architecture))
+            if not _is_blank_value(support):
+                bits.append(f"support={support}")
+            if not _is_blank_value(trial):
+                bits.append(f"trial={trial}")
+            if bits:
+                return " | ".join(bits)
+        return str(getattr(model_args, "model_name", "model"))
+
+    def _repeat_label(model_row):
+        if isinstance(model_row, dict):
+            repeat = _first_nonblank(model_row.get("Repeat"), model_row.get("repeat"))
+            if not _is_blank_value(repeat):
+                try:
+                    return f"R{int(float(repeat))}"
+                except Exception:
+                    return f"R{repeat}"
+        return "repeat"
+
+    # Build group totals before preflight so the denominator is stable and visible.
+    group_meta = {}
+    for idx, (model_row, model_args) in enumerate(jobs):
+        gkey = _progress_group_key(model_row, model_args)
+        item = group_meta.setdefault(gkey, {
+            "label": _progress_group_label(model_row, model_args),
+            "job_indices": [],
+            "total_units": 0,
+        })
+        item["job_indices"].append(idx)
+        item["total_units"] += total_heads_per_job
+
+    total_learning_units = sum(item["total_units"] for item in group_meta.values())
+    overall_progress = st.progress(
+        0.0,
+        text=f"Overall head learning progress: 0/{max(total_learning_units, 1)}",
+    )
     status = st.empty()
-    head_progress = st.progress(0)
+    st.markdown("#### Progress by model / trial")
+    progress_container = st.container()
+    group_bars = {}
+    group_status_slots = {}
+    with progress_container:
+        for gkey, meta in group_meta.items():
+            st.caption(meta["label"])
+            group_bars[gkey] = st.progress(
+                0.0,
+                text=f"0/{meta['total_units']} head evaluations",
+            )
+            group_status_slots[gkey] = st.empty()
 
     def _log_training_update(message: str, level: str = "info"):
         return None
 
-    def _render_training_tracker(current_key=None):
-        return None
+    # -------------------------------------------------------------
+    # Parallelize at the MODEL/REPEAT job level.
+    # Each worker: encode once -> compute ALL heads sequentially.
+    # Encoding is serialized through _HEAD_ENCODING_LOCK, but CPU head
+    # computation overlaps across up to N model/repeat jobs.
+    # -------------------------------------------------------------
+    max_parallel_jobs = max(1, int(parallel_jobs))
+    runnable_jobs = []
+    completed_jobs = 0
+    job_completed_units = {idx: 0 for idx in range(len(jobs))}
+    job_current_text = {idx: "Queued" for idx in range(len(jobs))}
 
-    def _finish_job(key, state: str, idx: int):
-        stack_done[key] = min(stack_done.get(key, 0) + 1, stack_totals.get(key, 1))
-        stack_status[key] = state
-        progress.progress((idx + 1) / max(len(jobs), 1))
-        _render_training_tracker()
+    def _refresh_progress_ui():
+        overall_done = int(sum(job_completed_units.values()))
+        overall_total = max(total_learning_units, 1)
+        overall_progress.progress(
+            min(overall_done / overall_total, 1.0),
+            text=f"Overall head learning progress: {overall_done}/{total_learning_units}",
+        )
+        for gkey, meta in group_meta.items():
+            indices = meta["job_indices"]
+            done = int(sum(job_completed_units.get(i, 0) for i in indices))
+            total = max(int(meta["total_units"]), 1)
+            active = [job_current_text.get(i, "Queued") for i in indices if job_current_text.get(i) not in {"Done", "Skipped", "Error"}]
+            group_bars[gkey].progress(
+                min(done / total, 1.0),
+                text=f"{done}/{meta['total_units']} head evaluations",
+            )
+            if active:
+                # Keep the model row compact even when it has many repeats.
+                group_status_slots[gkey].caption(" | ".join(active[:4]) + (f" | +{len(active)-4} more" if len(active) > 4 else ""))
+            elif done >= meta["total_units"]:
+                group_status_slots[gkey].caption("Complete")
 
     for idx, (model_row, model_args) in enumerate(jobs):
-        n_aug_label = getattr(model_args, "n_aug", model_row.get("N_Aug") if isinstance(model_row, dict) else "?")
+        n_aug_label = getattr(
+            model_args,
+            "n_aug",
+            model_row.get("N_Aug") if isinstance(model_row, dict) else "?",
+        )
         model_label = _model_training_label(model_row, model_args, n_aug_label)
         stack_key = _stack_key(model_row, model_args)
         stack_index = stack_done.get(stack_key, 0) + 1
         stack_total = max(stack_totals.get(stack_key, 1), 1)
-        head_progress.progress(0)
+        repeat_label = _repeat_label(model_row)
+        gkey = _progress_group_key(model_row, model_args)
 
+        # Preflight remains on the Streamlit/main thread.
         mismatch, mismatch_message, checkpoint_path = _checkpoint_task_mismatch(model_args)
         if mismatch:
             message = (
@@ -2943,7 +4886,6 @@ def _render_training_controls(ctx):
                 f"{mismatch_message}"
             )
             status.warning(message)
-            _log_training_update(message, "warning")
             summary_rows.append(
                 _training_status_row(
                     model_row,
@@ -2954,55 +4896,79 @@ def _render_training_controls(ctx):
                     cache_path=checkpoint_path,
                 )
             )
-            _finish_job(stack_key, "skipped_class_mismatch", idx)
+            stack_done[stack_key] = min(stack_done.get(stack_key, 0) + 1, stack_totals.get(stack_key, 1))
+            stack_status[stack_key] = "skipped_class_mismatch"
+            completed_jobs += 1
+            job_completed_units[idx] = total_heads_per_job
+            job_current_text[idx] = "Skipped"
+            _refresh_progress_ui()
             continue
 
         if skip_existing and not force_retrain:
-            has_cache_entry, cache_path = _cache_has_n_aug_entry(model_args, int(n_aug_label))
+            has_cache_entry, cache_path = _cache_has_n_aug_entry(
+                model_args,
+                int(n_aug_label),
+                k_values=k_values,
+                prototype_strategies=prototype_strategies,
+                prototype_components=proto_components,
+                baseline_names=selected_baselines,
+                include_knn=include_knn,
+                include_prototypes=include_prototypes,
+                include_baselines=include_baselines,
+                embedding_views=embedding_views,
+            )
             if has_cache_entry:
-                message = (
-                    f"Skipping existing classifier heads for {model_label} "
-                    f"({idx + 1}/{len(jobs)}, model stack {stack_index}/{stack_total})"
-                )
-                status.info(message)
-                _log_training_update(message)
                 cache_entry, _ = _load_n_aug_cache_entry(model_args, int(n_aug_label))
                 _sync_sidebar_context_to_trained_head(model_args, cache_entry)
                 _persist_best_head_metrics_to_registry(ctx, model_row, model_args, cache_entry)
-                summary_rows.append(_cache_summary_row(model_row, model_args, int(n_aug_label), "skipped_existing"))
-                _finish_job(stack_key, "skipped_existing", idx)
+                summary_rows.append(
+                    _cache_summary_row(model_row, model_args, int(n_aug_label), "skipped_existing")
+                )
+                stack_done[stack_key] = min(stack_done.get(stack_key, 0) + 1, stack_totals.get(stack_key, 1))
+                stack_status[stack_key] = "skipped_existing"
+                completed_jobs += 1
+                job_completed_units[idx] = total_heads_per_job
+                job_current_text[idx] = "Skipped"
+                _refresh_progress_ui()
                 continue
 
         if force_retrain:
-            removed_cache_entry, cache_path = _delete_n_aug_cache_entry(model_args, int(n_aug_label))
-            if removed_cache_entry:
-                _log_training_update(
-                    f"Deleted existing n_aug={int(n_aug_label)} cache entry for {model_label}: {cache_path}"
-                )
-            deleted_db_heads = _delete_db_heads_for_n_aug(ctx, model_row, model_args, int(n_aug_label))
-            if deleted_db_heads:
-                _log_training_update(
-                    f"Deleted {deleted_db_heads} stored learned-head DB row(s) for n_aug={int(n_aug_label)} "
-                    f"before force retrain."
-                )
+            _delete_n_aug_cache_entry(model_args, int(n_aug_label))
+            _delete_db_heads_for_n_aug(ctx, model_row, model_args, int(n_aug_label))
 
-        message = (
-            f"Encoding embeddings for {model_label} "
-            f"({idx + 1}/{len(jobs)}, model/n_aug job {stack_index}/{stack_total})"
+        runnable_jobs.append(
+            {
+                "idx": idx,
+                "model_row": model_row,
+                "model_args": model_args,
+                "n_aug_label": int(n_aug_label),
+                "model_label": model_label,
+                "repeat_label": repeat_label,
+                "group_key": gkey,
+                "stack_key": stack_key,
+            }
         )
-        status.info(message)
-        _log_training_update(message)
-        job_state = "trained"
+        job_current_text[idx] = f"{repeat_label}: queued"
 
-        def _head_progress_callback(info):
-            head_index = int(info.get("head_index", 0) or 0)
-            total_heads = max(int(info.get("total_heads", 1) or 1), 1)
-            head_progress.progress(min(head_index / total_heads, 1.0))
+    _refresh_progress_ui()
+    status.info(
+        f"Running {len(runnable_jobs)} model/repeat job(s) with up to "
+        f"{min(max_parallel_jobs, max(len(runnable_jobs), 1))} parallel workers. "
+        f"Each job has {total_heads_per_job} head evaluations; GPU embedding is serialized."
+    )
 
+    progress_events = queue.Queue()
 
-        try:
+    def _run_complete_model_job(job):
+        """Worker body: one complete model/repeat, including every selected head."""
+        def _worker_progress(info):
+            progress_events.put((job["idx"], dict(info or {})))
+
+        # One native BLAS/OpenMP thread per outer job prevents 10 workers from
+        # each spawning 16 more threads while preserving full machine usage.
+        with threadpool_limits(limits=1):
             result, cache_path = train_heads_for_args(
-                model_args,
+                job["model_args"],
                 k_values=k_values,
                 prototype_strategies=prototype_strategies,
                 prototype_components=proto_components,
@@ -3011,121 +4977,131 @@ def _render_training_controls(ctx):
                 include_prototypes=include_prototypes,
                 include_baselines=include_baselines,
                 overwrite_current_n_aug=overwrite,
-                progress_callback=_head_progress_callback,
+                progress_callback=_worker_progress,
+                encoding_lock=_HEAD_ENCODING_LOCK,
+                embedding_views=embedding_views,
             )
-            _sync_sidebar_context_to_trained_head(model_args, result)
-            _persist_best_head_metrics_to_registry(ctx, model_row, model_args, result)
-            summary_rows.append(_result_summary_row(model_row, result, cache_path))
-            _log_training_update(
-                f"Finished classifier heads for {model_label}: "
-                f"{format_classifier_config(result.get('best_config'))} "
-                f"(Valid MCC={result.get('best_valid_mcc', result.get('best_mcc'))})",
-                "success",
-            )
+        return result, cache_path
 
-            # Keep sidebar/current inference in sync when training the current model.
-            if train_target == "Current sidebar model":
-                st.session_state["sidebar_classification_head_config"] = str(result.get("best_config"))
-                st.session_state["optimized_k_value"] = str(result.get("best_config"))
-                st.session_state["learned_classifier_label"] = format_classifier_config(result.get("best_config"))
-                st.session_state["k_opt_best_mcc"] = result.get("best_mcc")
-                st.session_state["k_opt_curve"] = result.get("knn", {}).get("mcc_per_k", [])
-                st.session_state["k_opt_proto_results"] = result.get("prototypes", {})
-                st.session_state["current_n_aug"] = int(getattr(model_args, "n_aug", 0) or 0)
-
-        except Exception as e:
-            if _is_class_count_mismatch_error(e):
-                # Only recalculate and overwrite classifier heads, do not retrain backbone
-                job_state = "recalculated_heads_class_mismatch"
-                message = str(e)
-                checkpoint_path = _extract_model_path_from_error(e)
-                status.warning(
-                    f"Class-count mismatch detected for {model_label} (model stack {stack_index}/{stack_total}). "
-                    f"The embedding model is unchanged. Old classifier heads are invalid and will be replaced. "
-                    f"Recalculating and overwriting classifier heads for the current task/classes.\n\n"
-                    f"Details: {message}"
-                )
-                _log_training_update(
-                    f"Class-count mismatch for {model_label}; recalculating heads. Details: {message}",
-                    "warning",
-                )
-                try:
-                    # Try head training again, forcing overwrite
-                    result, cache_path = train_heads_for_args(
-                        model_args,
-                        k_values=k_values,
-                        prototype_strategies=prototype_strategies,
-                        prototype_components=proto_components,
-                        baseline_names=selected_baselines,
-                        include_knn=include_knn,
-                        include_prototypes=include_prototypes,
-                        include_baselines=include_baselines,
-                        overwrite_current_n_aug=True,
-                        progress_callback=_head_progress_callback,
-                    )
-                    _sync_sidebar_context_to_trained_head(model_args, result)
-                    _persist_best_head_metrics_to_registry(ctx, model_row, model_args, result)
-                    summary_rows.append(_result_summary_row(model_row, result, cache_path))
-                    _log_training_update(
-                        f"Finished recalculated classifier heads for {model_label}: "
-                        f"{format_classifier_config(result.get('best_config'))} "
-                        f"(Valid MCC={result.get('best_valid_mcc', result.get('best_mcc'))})",
-                        "success",
-                    )
-                    if train_target == "Current sidebar model":
-                        st.session_state["sidebar_classification_head_config"] = str(result.get("best_config"))
-                        st.session_state["optimized_k_value"] = str(result.get("best_config"))
-                        st.session_state["learned_classifier_label"] = format_classifier_config(result.get("best_config"))
-                        st.session_state["k_opt_best_mcc"] = result.get("best_mcc")
-                        st.session_state["k_opt_curve"] = result.get("knn", {}).get("mcc_per_k", [])
-                        st.session_state["k_opt_proto_results"] = result.get("prototypes", {})
-                        st.session_state["current_n_aug"] = int(getattr(model_args, "n_aug", 0) or 0)
-                except Exception as recalc_exc:
-                    status.error(
-                        f"Classifier head recalculation failed for {model_label}: {recalc_exc}\n\n"
-                        f"Original error: {message}"
-                    )
-                    _log_training_update(
-                        f"Classifier head recalculation failed for {model_label}: {recalc_exc}",
-                        "error",
-                    )
-                    summary_rows.append(
-                        _training_status_row(
-                            model_row,
-                            model_args,
-                            int(n_aug_label),
-                            "error_head_recalc_failed",
-                            f"Head recalculation failed: {recalc_exc}",
-                            cache_path=checkpoint_path,
-                        )
-                    )
+    def _drain_progress_events():
+        changed = False
+        while True:
+            try:
+                job_idx, info = progress_events.get_nowait()
+            except queue.Empty:
+                break
+            changed = True
+            job = next((j for j in runnable_jobs if j["idx"] == job_idx), None)
+            if job is None:
+                continue
+            phase = str(info.get("phase", "heads"))
+            if phase == "encoding":
+                job_current_text[job_idx] = f"{job['repeat_label']}: encoding embeddings"
+                # Encoding is not counted as a head-learning unit.
+                job_completed_units[job_idx] = max(job_completed_units.get(job_idx, 0), 0)
             else:
-                job_state = "error"
-                _log_training_update(f"Classifier-head training failed for {model_label}: {e}", "error")
-                summary_rows.append(
-                    {
-                        "Status": "error",
-                        "Model ID": model_row.get("Model ID") if isinstance(model_row, dict) else None,
-                        "Model": (
-                            model_row.get("Model Name")
-                            or model_row.get("model_name")
-                            or getattr(model_args, "model_name", None)
-                            if isinstance(model_row, dict)
-                            else getattr(model_args, "model_name", None)
-                        ),
-                        "N Aug": getattr(model_args, "n_aug", None),
-                        "Best Config": None,
-                        "Best Head": None,
-                        "Best Valid MCC": None,
-                        "N train": None,
-                        "N valid": None,
-                        "Cache Path": f"ERROR: {e}",
-                    }
+                head_index = max(int(info.get("head_index", 0) or 0), 0)
+                total_heads = max(int(info.get("total_heads", total_heads_per_job) or total_heads_per_job), 1)
+                # The callback fires when a head starts. Therefore head_index-1
+                # heads are definitely complete; the current head is shown in text.
+                completed = min(max(head_index - 1, 0), total_heads_per_job)
+                job_completed_units[job_idx] = max(job_completed_units.get(job_idx, 0), completed)
+                head_name = str(info.get("head", "head"))
+                job_current_text[job_idx] = (
+                    f"{job['repeat_label']}: {head_name} "
+                    f"({head_index}/{total_heads})"
                 )
-                with st.expander(f"Traceback for {model_label}"):
-                    st.code(traceback.format_exc())
+        if changed:
+            _refresh_progress_ui()
 
-        _finish_job(stack_key, job_state, idx)
+    if runnable_jobs:
+        worker_count = min(max_parallel_jobs, len(runnable_jobs))
+        with ThreadPoolExecutor(
+            max_workers=worker_count,
+            thread_name_prefix="learned-head-job",
+        ) as executor:
+            future_to_job = {
+                executor.submit(_run_complete_model_job, job): job
+                for job in runnable_jobs
+            }
+            pending = set(future_to_job)
+
+            # Poll so Streamlit can receive progress from workers while jobs run,
+            # rather than only updating when a whole repeat finishes.
+            while pending:
+                done, pending = wait(pending, timeout=0.15, return_when=FIRST_COMPLETED)
+                _drain_progress_events()
+
+                for future in done:
+                    job = future_to_job[future]
+                    model_row = job["model_row"]
+                    model_args = job["model_args"]
+                    model_label = job["model_label"]
+                    stack_key = job["stack_key"]
+                    job_idx = job["idx"]
+                    job_state = "trained"
+
+                    try:
+                        result, cache_path = future.result()
+                        _sync_sidebar_context_to_trained_head(model_args, result)
+                        _persist_best_head_metrics_to_registry(ctx, model_row, model_args, result)
+                        summary_rows.append(_result_summary_row(model_row, result, cache_path))
+
+                        status.success(
+                            f"Finished {model_label}: "
+                            f"{format_classifier_config(result.get('best_config'))} "
+                            f"(Valid MCC={result.get('best_valid_mcc', result.get('best_mcc'))})"
+                        )
+
+                        if train_target == current_repeat_target:
+                            st.session_state["sidebar_classification_head_config"] = str(result.get("best_config"))
+                            st.session_state["optimized_k_value"] = str(result.get("best_config"))
+                            st.session_state["learned_classifier_label"] = format_classifier_config(result.get("best_config"))
+                            st.session_state["k_opt_best_mcc"] = result.get("best_mcc")
+                            st.session_state["k_opt_curve"] = result.get("knn", {}).get("mcc_per_k", [])
+                            st.session_state["k_opt_proto_results"] = result.get("prototypes", {})
+                            st.session_state["current_n_aug"] = int(getattr(model_args, "n_aug", 0) or 0)
+
+                        job_completed_units[job_idx] = total_heads_per_job
+                        job_current_text[job_idx] = "Done"
+
+                    except Exception as exc:
+                        job_state = "error"
+                        # Mark the failed job complete from a scheduling/progress perspective;
+                        # the summary clearly records the error.
+                        job_completed_units[job_idx] = total_heads_per_job
+                        job_current_text[job_idx] = "Error"
+                        summary_rows.append(
+                            {
+                                "Status": "error",
+                                "Model ID": model_row.get("Model ID") if isinstance(model_row, dict) else None,
+                                "Model": (
+                                    model_row.get("Model Name")
+                                    or model_row.get("model_name")
+                                    or getattr(model_args, "model_name", None)
+                                    if isinstance(model_row, dict)
+                                    else getattr(model_args, "model_name", None)
+                                ),
+                                "N Aug": getattr(model_args, "n_aug", None),
+                                "Best Config": None,
+                                "Best Head": None,
+                                "Best Valid MCC": None,
+                                "N train": None,
+                                "N valid": None,
+                                "Cache Path": f"ERROR: {exc}",
+                            }
+                        )
+                        status.error(f"Classifier-head job failed for {model_label}: {exc}")
+
+                    stack_done[stack_key] = min(
+                        stack_done.get(stack_key, 0) + 1,
+                        stack_totals.get(stack_key, 1),
+                    )
+                    stack_status[stack_key] = job_state
+                    completed_jobs += 1
+                    _refresh_progress_ui()
+
+            _drain_progress_events()
 
     _clear_existing_heads_cache()
     _refresh_leaderboard_state_after_head_training(ctx)
@@ -3148,6 +5124,7 @@ def _render_training_controls(ctx):
                 {
                     "Model ID": model_row.get("Model ID") if isinstance(model_row, dict) else None,
                     "Model": model_row.get("Model Name") if isinstance(model_row, dict) else None,
+                    "Architecture": _architecture_from_model_row(model_row, _model_args),
                     "Error": err,
                 }
             )
@@ -3169,11 +5146,96 @@ def _render_training_controls(ctx):
 
 
 # -------------------------------------------------
+# Trial-level repeated-holdout progress
+# -------------------------------------------------
+
+def _render_repeated_trial_table(task: str | None) -> None:
+    """Show one row per completed Optuna trial with its repeat-score array."""
+    if not task:
+        return
+    root = Path("logs") / "progresses" / str(task) / "csv"
+    if not root.is_dir():
+        return
+    frames = []
+    for path in root.glob("*_repeat_progress.csv"):
+        try:
+            frame = pd.read_csv(path)
+        except (OSError, pd.errors.EmptyDataError, pd.errors.ParserError):
+            continue
+        if not frame.empty:
+            frames.append(frame)
+    if not frames:
+        return
+    progress = pd.concat(frames, ignore_index=True, sort=False)
+    if "trial_index" not in progress or "event" not in progress:
+        return
+    progress = progress.copy()
+    progress["event"] = progress["event"].astype(str)
+    progress["trial_index"] = pd.to_numeric(progress["trial_index"], errors="coerce")
+    progress = progress.dropna(subset=["trial_index"])
+    if progress.empty:
+        return
+
+    aggregate = progress[progress["event"].eq("trial_aggregate")].copy()
+    repeats = progress[progress["event"].eq("repeat_completed")].copy()
+    rows = []
+    complete_keys = set()
+    for _, row in aggregate.sort_values(["run_tag", "trial_index"]).drop_duplicates(
+        ["run_tag", "trial_index"], keep="last"
+    ).iterrows():
+        try:
+            scores = json.loads(row.get("completed_scores", "[]"))
+        except (TypeError, json.JSONDecodeError):
+            scores = []
+        if not isinstance(scores, list) or len(scores) <= 1:
+            continue
+        tag = str(row.get("run_tag", ""))
+        complete_keys.add((tag, int(row["trial_index"])))
+        fraction_match = re.search(r"_P(0p\d+)", tag)
+        phase = "CNN/MLP" if "CNN_MLP" in tag else "Siamese" if "SIAMESE" in tag else "Unknown"
+        rows.append({
+            "Phase": phase,
+            "Support": fraction_match.group(1) if fraction_match else "—",
+            "Trial": int(row["trial_index"]),
+            "Repeat coverage": f"{len(scores)}/{len(scores)}",
+            "Validation MCC mean": row.get("completed_mean"),
+            "Validation MCC sample SD": float(np.std(scores, ddof=1)),
+            "Validation MCC array": scores,
+            "Run tag": tag,
+            "HParams": row.get("hparams", "{}"),
+        })
+    st.subheader("Repeated-holdout Optuna trials")
+    st.caption(
+        "One row per completed Optuna trial and support fraction. Each row is eligible only "
+        "when its full configured repeat array completed; partial trials remain excluded."
+    )
+    if rows:
+        st.dataframe(_arrow_safe_dataframe(pd.DataFrame(rows)), use_container_width=True, hide_index=True)
+    repeat_keys = {
+        (str(run_tag), int(trial))
+        for run_tag, trial in repeats[["run_tag", "trial_index"]].dropna().itertuples(index=False, name=None)
+    }
+    partial_count = len(repeat_keys - complete_keys)
+    if partial_count:
+        st.caption(f"{partial_count} trial(s) currently partial and excluded from the table above.")
+
+
+# -------------------------------------------------
 # Public page render
 # -------------------------------------------------
 
 def render(ctx):
     st.header("🧠 Learned Embedding Classification")
+
+    active_task = st.session_state.get("production_task") or getattr(ctx.args, "task", None)
+    _render_repeated_trial_table(active_task)
+    try:
+        from otitenet.app.pages.leaderboard import _repeated_holdout_summary_for_task
+
+        aggregate_summary, _ = _repeated_holdout_summary_for_task(active_task)
+        aggregate_evaluation = not aggregate_summary.empty
+    except Exception:
+        aggregate_evaluation = False
 
     st.caption(
         "Existing learned-embedding classifier heads from saved results: KNN, baselines, "
@@ -3197,7 +5259,12 @@ def render(ctx):
             "Show ALL available models",
             value=False,
             key="learned_show_all_models",
-            help="Show all models with trained heads, ignoring the top N filter."
+            help=(
+                "Diagnostic mode: load every fold artifact. By default aggregate reporting "
+                "loads every checkpoint from each mean-best shared Optuna trial."
+                if aggregate_evaluation
+                else "Show all models with trained heads, ignoring the top N filter."
+            ),
         )
 
     with c3:
@@ -3234,11 +5301,19 @@ def render(ctx):
                 prod_head = "head not stored yet"
             st.info(f"🎯 **Current Production Model:** {prod.get('Model Name')} (#{prod.get('model_number', '?')}) - {prod_head}")
 
-    active_task = st.session_state.get("production_task") or getattr(ctx.args, "task", None)
+    if aggregate_evaluation:
+        st.caption(
+            "Aggregate reporting loads only complete repeat arrays from mean-best shared "
+            "Optuna trials. Enable Show ALL only for artifact-level diagnostics."
+        )
+    winner_scoped = bool(aggregate_evaluation and not show_all_models)
     load_top_n = 99999 if show_all_models else int(top_n)
     split_cache_segment = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(st.session_state.get("sidebar_split_combo_key") or "all"))
-    cache_key = f"learned_existing_heads_df_v8_{active_task}_{split_cache_segment}_top_{load_top_n}"
-    error_key = f"learned_existing_errors_v8_{active_task}_{split_cache_segment}_top_{load_top_n}"
+    load_scope = "mean_winners" if winner_scoped else ("all" if show_all_models else "top")
+    cache_key = f"learned_existing_heads_df_v11_{active_task}_{split_cache_segment}_{load_scope}_{load_top_n}"
+    error_key = f"learned_existing_errors_v11_{active_task}_{split_cache_segment}_{load_scope}_{load_top_n}"
+
+    winner_models_df = _load_repeated_holdout_winners(ctx) if winner_scoped else None
 
     if reload_clicked:
         _clear_existing_heads_cache()
@@ -3257,7 +5332,12 @@ def render(ctx):
                 else "Reloading existing classifier heads..."
             )
             with st.spinner(spinner_text):
-                heads_df, errors_df = _load_existing_heads(ctx, top_n=load_top_n)
+                heads_df, errors_df = _load_existing_heads(
+                    ctx,
+                    top_n=load_top_n,
+                    aggregate_all=bool(show_all_models),
+                    models_df=winner_models_df,
+                )
             st.session_state[cache_key] = heads_df
             st.session_state[error_key] = errors_df
             st.success("Reloaded classifier heads with latest saved metrics.")
@@ -3318,7 +5398,12 @@ def render(ctx):
             else "Loading existing classifier heads..."
         )
         with st.spinner(spinner_text):
-            heads_df, errors_df = _load_existing_heads(ctx, top_n=load_top_n)
+            heads_df, errors_df = _load_existing_heads(
+                ctx,
+                top_n=load_top_n,
+                aggregate_all=bool(show_all_models),
+                models_df=winner_models_df,
+            )
             st.session_state[cache_key] = heads_df
             st.session_state[error_key] = errors_df
 
@@ -3326,23 +5411,44 @@ def render(ctx):
     errors_df = st.session_state.get(error_key, pd.DataFrame())
     heads_df = _merge_recent_training_heads(heads_df)
 
-    _render_metric_row(heads_df)
+    if aggregate_evaluation:
+        _render_cross_validated_metric_row(heads_df)
+    else:
+        _render_metric_row(heads_df)
 
     filtered_df = _render_filters(heads_df)
 
-    _render_charts(filtered_df)
+    if aggregate_evaluation:
+        _render_cross_validated_charts(filtered_df)
+    else:
+        _render_charts(filtered_df)
 
     try:
         from otitenet.app.pages.leaderboard import render_validation_threshold_heatmap
 
-        heatmap_models_df = _load_top_models(ctx, top_n=load_top_n)
-        render_validation_threshold_heatmap(heatmap_models_df, page_key="learned_embedding")
+        heatmap_models_df = (
+            winner_models_df
+            if winner_scoped
+            else _load_top_models(
+                ctx, top_n=load_top_n, aggregate_all=bool(show_all_models)
+            )
+        )
+        if aggregate_evaluation:
+            with st.expander("Fold-level threshold diagnostic (not a reported aggregate)"):
+                render_validation_threshold_heatmap(
+                    heatmap_models_df, page_key="learned_embedding"
+                )
+        else:
+            render_validation_threshold_heatmap(heatmap_models_df, page_key="learned_embedding")
     except Exception as e:
         st.warning(f"Could not render validation threshold heatmap: {e}")
 
     st.divider()
 
-    _render_head_tables(filtered_df)
+    if aggregate_evaluation:
+        _render_cross_validated_head_results(filtered_df)
+    else:
+        _render_head_tables(filtered_df)
 
     if errors_df is not None and len(errors_df) > 0:
         with st.expander("Models where classifier heads could not be loaded"):

@@ -1,4 +1,5 @@
 import argparse
+import csv
 import glob
 import io
 import json
@@ -24,6 +25,7 @@ from otitenet.app.display_metrics import (
 from otitenet.app.model_loading import load_model_and_prototypes
 from otitenet.app.artifact_registry import (
     allow_legacy_best_models_artifacts,
+    clear_artifact_registry_caches,
     preferred_model_artifact_dir,
     scan_best_models_registry,
 )
@@ -41,6 +43,7 @@ from otitenet.app.utils import (
     ensure_calibration_alias_columns,
     extract_params_from_log_path,
     filter_models_df_by_task,
+    fold_from_model_row,
     format_classifier_config,
     get_calibration_metrics,
     get_model_order_metric,
@@ -48,15 +51,16 @@ from otitenet.app.utils import (
     get_split_mcc_metrics,
     metric_value_from_mapping,
     resolve_best_classifier_config,
+    repeat_from_model_row,
     sort_dataframe_by_model_metric,
     split_combo_key_from_row,
     split_config_key,
+    support_fraction_from_model_row,
 )
 from otitenet.app.utils_dataset_names import get_short_dataset_name, get_short_dataset_names
 from otitenet.data.data_getters import get_images_loaders
 from otitenet.data.labels import labels_for_task
 from otitenet.logging.metrics import MCC
-from otitenet.train.train_triplet_new import TrainAE
 from otitenet.utils.encoding_utils import (
     compute_prototypes_by_strategy,
     flatten_prototype_dict,
@@ -68,8 +72,9 @@ from otitenet.utils.utils import get_empty_traces
 # Shared helpers
 # -------------------------------------------------
 
-_FRESH_FRACTIONS = ["0p02", "0p05", "0p1", "0p25", "0p5"]
+_FRESH_FRACTIONS = ["0p0", "0p02", "0p05", "0p1", "0p25", "0p5"]
 _FRESH_FRACTION_CALIBRATION = {
+    "0p0": 0,
     "0p5": 122,
     "0p25": 61,
     "0p1": 24,
@@ -128,10 +133,22 @@ def _checkpoint_class_count_for_run_dir(run_dir: str) -> Optional[int]:
     if not run_dir:
         return None
     model_path = run_dir if run_dir.endswith(".pth") else os.path.join(run_dir, "model.pth")
-    if not os.path.exists(model_path):
-        return None
     try:
-        checkpoint = torch.load(model_path, map_location="cpu")
+        stat = os.stat(model_path)
+    except OSError:
+        return None
+    return _checkpoint_class_count_cached(model_path, stat.st_mtime_ns, stat.st_size)
+
+
+@st.cache_data(show_spinner=False, max_entries=20000)
+def _checkpoint_class_count_cached(model_path: str, mtime_ns: int, size: int) -> Optional[int]:
+    try:
+        try:
+            checkpoint = torch.load(model_path, map_location="cpu", mmap=True)
+        except RuntimeError as exc:
+            if "mmap" not in str(exc).lower():
+                raise
+            checkpoint = torch.load(model_path, map_location="cpu")
         state = checkpoint.get("model_state_dict", checkpoint) if isinstance(checkpoint, dict) else checkpoint
         if not isinstance(state, dict):
             return None
@@ -243,7 +260,7 @@ def top_models_head_label(row_dict, args):
             stored_head = row.get("Head")
             if _has_value(stored_head) and str(stored_head).strip() != "—":
                 return str(stored_head)
-        if not _has_value(head_config):
+        if not _has_value(head_config) and st.session_state.get("leaderboard_enrich_all_metrics", False):
             head_config = resolve_best_classifier_config(local_args, use_optimized=True)
 
         metadata = _load_model_row_metadata(row)
@@ -368,7 +385,13 @@ def _normalized_model_value(row: pd.Series, *columns: str) -> str:
 
 
 def _inference_fraction_model_rows(models_df: pd.DataFrame, fraction: str) -> pd.DataFrame:
-    """Select app model rows for one hist-v2 fraction and the inference split."""
+    """Select app model rows for one support fraction and the inference split.
+
+    Historical runs used one fixed ``inference_fraction_hist_v2`` path and a
+    globally fixed calibration count.  Repeated patient holdouts instead encode
+    the support fraction in each scenario path; their exact image counts can
+    differ by one across repeats.  The path token is therefore authoritative.
+    """
     if models_df is None or models_df.empty:
         return pd.DataFrame()
 
@@ -385,7 +408,6 @@ def _inference_fraction_model_rows(models_df: pd.DataFrame, fraction: str) -> pd
         df.get("N_Calibration", df.get("n_calibration")), errors="coerce"
     )
     expected_n = _FRESH_FRACTION_CALIBRATION[fraction]
-    dataset_token = f"inference_fraction_hist_v2_train{fraction}_seed42"
     model_paths = df.apply(
         lambda row: " ".join(
             str(_first_value(row.get(column), default=""))
@@ -399,12 +421,20 @@ def _inference_fraction_model_rows(models_df: pd.DataFrame, fraction: str) -> pd
         ).lower(),
         axis=1,
     )
-    return df[
-        valid
-        & test
+    # Accept both the legacy ``train0_seed42`` spelling and modern scenario
+    # paths such as ``..._r4_holdout1_train0p25_seed277``.
+    requested = "0p0" if fraction in {"0", "0p0"} else str(fraction)
+    extracted = model_paths.str.extract(
+        r"(?:^|[_/])train(?P<fraction>0(?:p\d+)?)(?:_seed|[_/]|$)",
+        expand=True,
+    )["fraction"].replace({"0": "0p0"})
+    legacy_fraction = "0" if requested == "0p0" else requested
+    legacy_token = f"inference_fraction_hist_v2_train{legacy_fraction}_seed42"
+    fraction_match = extracted.eq(requested) | (
+        model_paths.str.contains(legacy_token, regex=False)
         & n_calibration.eq(expected_n)
-        & model_paths.str.contains(dataset_token, regex=False)
-    ].copy()
+    )
+    return df[valid & test & fraction_match].copy()
 
 
 def _is_cnn_model_row(row: pd.Series) -> bool:
@@ -418,17 +448,105 @@ def _is_mlp_head_row(row: pd.Series) -> bool:
     """Return whether the displayed app head is an MLP head."""
     head = _normalized_model_value(
         row,
-        "Head Config",
         "Head",
-        "best_head_config",
+        "Head Config",
         "best_head_name",
+        "best_head_config",
     )
     return "mlp" in head
 
 
-def _fresh_score_comparison_table(models_df: pd.DataFrame) -> pd.DataFrame:
-    """Compare app-selected retrained heads with original fresh CNN/MLP runs."""
-    base_path = _find_project_artifact("inference_fraction_best_by_architecture.csv")
+def _saved_head_model_rows(models_df: pd.DataFrame) -> pd.DataFrame:
+    """Keep rows whose validation score has complete saved-head provenance."""
+    if models_df is None or models_df.empty or "Valid MCC" not in models_df.columns:
+        return pd.DataFrame(columns=getattr(models_df, "columns", None))
+
+    valid_mcc = pd.to_numeric(models_df["Valid MCC"], errors="coerce").notna()
+    head_present = models_df.apply(
+        lambda row: _has_value(
+            _first_value(
+                row.get("Head"),
+                row.get("Head Config"),
+                row.get("best_head_name"),
+                row.get("best_head_config"),
+            )
+        ),
+        axis=1,
+    )
+    retained = models_df[valid_mcc & head_present].copy()
+    if retained.empty:
+        return retained
+
+    # Historical saved heads did not always persist n_aug.  By contract those
+    # runs used no head augmentation, so expose the missing value as zero.
+    if "Head N Aug" not in retained.columns:
+        retained["Head N Aug"] = 0
+    retained["Head N Aug"] = retained.apply(
+        lambda row: _first_value(
+            row.get("Head N Aug"),
+            row.get("N Aug"),
+            row.get("best_head_n_aug"),
+            default=0,
+        ),
+        axis=1,
+    )
+    return retained
+
+
+def _siamese_head_and_n_aug(row: pd.Series) -> Tuple[Any, Any]:
+    """Return saved-head provenance or the original Siamese inference head."""
+    head = _first_value(
+        row.get("Head"),
+        row.get("Head Config"),
+        row.get("best_head_name"),
+        row.get("best_head_config"),
+    )
+    if not _has_value(head):
+        head = top_models_head_label(row.to_dict(), argparse.Namespace())
+
+    n_aug = _first_value(
+        row.get("Head N Aug"),
+        row.get("N Aug"),
+        row.get("best_head_n_aug"),
+        default=0,
+    )
+    return head, n_aug
+
+
+def _source_run_id(row: pd.Series) -> str:
+    """Return a compact, searchable source-run identifier for provenance."""
+    source = _first_value(
+        row.get("Source Run Path"),
+        row.get("Log Path"),
+        row.get("Artifact ID"),
+        default="",
+    )
+    source_id = Path(str(source).rstrip("/")).name
+    return source_id[:12]
+
+
+def _fresh_metric_comparison_table(
+    models_df: pd.DataFrame,
+    model_metric: str,
+    cnn_mlp_metric: Optional[str],
+    selection_metric: str = "Valid MCC",
+    task: Optional[str] = None,
+) -> pd.DataFrame:
+    """Report one metric for models selected by a validation metric.
+
+    Sensitivity and specificity are companion metrics of either the MCC- or
+    AUC-selected winner; they are never used as selection criteria themselves.
+    """
+    # This project-level CSV predates task-scoped comparison artifacts and was
+    # generated for four_classes_220818.  Never leak it into another selected
+    # task; new tasks must remain blank until their own CNN/MLP runs exist.
+    legacy_csv_tasks = {"four_classes_220818"}
+    allow_legacy_csv = task is None or str(task) in legacy_csv_tasks
+    base_path = (
+        _find_project_artifact("inference_fraction_best_by_architecture.csv")
+        if allow_legacy_csv
+        else None
+    )
     if base_path is None and (models_df is None or models_df.empty):
         return pd.DataFrame()
 
@@ -440,66 +558,86 @@ def _fresh_score_comparison_table(models_df: pd.DataFrame) -> pd.DataFrame:
     for fraction in _FRESH_FRACTIONS:
         row: Dict[str, Any] = {
             "fraction": fraction,
-            "n_calibration": _FRESH_FRACTION_CALIBRATION[fraction],
+            "inference train images": _FRESH_FRACTION_CALIBRATION[fraction],
+            "Siamese": np.nan,
+            "CNN/MLP": np.nan,
+            "CNN/head": np.nan,
         }
 
-        if not base_df.empty and "fraction" in base_df.columns:
+        if cnn_mlp_metric and not base_df.empty and "fraction" in base_df.columns:
             base_match = base_df[base_df["fraction"] == fraction]
             if not base_match.empty:
                 row["CNN/MLP"] = pd.to_numeric(
-                    pd.Series([base_match.iloc[0].get("cnn_mlp_best_mcc")]),
+                    pd.Series([base_match.iloc[0].get(cnn_mlp_metric)]),
                     errors="coerce",
                 ).iloc[0]
 
         fraction_models = _inference_fraction_model_rows(models_df, fraction)
-        if not fraction_models.empty and "Valid MCC" in fraction_models.columns:
+        if not fraction_models.empty and selection_metric in fraction_models.columns:
             cnn_mask = fraction_models.apply(_is_cnn_model_row, axis=1)
-            siamese_best = _best_row_by_metric(fraction_models[~cnn_mask], "Valid MCC")
+            siamese_best = _best_row_by_metric(
+                fraction_models[~cnn_mask], selection_metric
+            )
             if siamese_best is not None:
+                siamese_head, siamese_n_aug = _siamese_head_and_n_aug(siamese_best)
                 row["Siamese"] = pd.to_numeric(
-                    pd.Series([siamese_best.get("Valid MCC")]), errors="coerce"
+                    pd.Series([siamese_best.get(model_metric)]), errors="coerce"
                 ).iloc[0]
-                row["Siamese head"] = _first_value(
-                    siamese_best.get("Head"), siamese_best.get("Head Config")
-                )
-                row["Siamese n_aug"] = _first_value(
-                    siamese_best.get("Head N Aug"), siamese_best.get("N Aug")
-                )
+                row["Siamese head"] = siamese_head
+                row["Siamese n_aug"] = siamese_n_aug
+                row["Siamese source"] = _source_run_id(siamese_best)
 
-            custom_cnn = fraction_models[
-                cnn_mask & ~fraction_models.apply(_is_mlp_head_row, axis=1)
+            saved_head_models = _saved_head_model_rows(fraction_models)
+            saved_cnn_mask = saved_head_models.apply(_is_cnn_model_row, axis=1)
+            custom_cnn = saved_head_models[
+                saved_cnn_mask & ~saved_head_models.apply(_is_mlp_head_row, axis=1)
             ]
-            cnn_best = _best_row_by_metric(custom_cnn, "Valid MCC")
+            cnn_best = _best_row_by_metric(custom_cnn, selection_metric)
             if cnn_best is not None:
                 row["CNN/head"] = pd.to_numeric(
-                    pd.Series([cnn_best.get("Valid MCC")]), errors="coerce"
+                    pd.Series([cnn_best.get(model_metric)]), errors="coerce"
                 ).iloc[0]
                 row["CNN/head classifier"] = _first_value(
                     cnn_best.get("Head"), cnn_best.get("Head Config")
                 )
                 row["CNN/head n_aug"] = _first_value(
-                    cnn_best.get("Head N Aug"), cnn_best.get("N Aug")
+                    cnn_best.get("Head N Aug"), cnn_best.get("N Aug"), default=0
                 )
+                row["CNN/head source"] = _source_run_id(cnn_best)
 
         rows.append(row)
 
     df = pd.DataFrame(rows)
     ordered_cols = [
         "fraction",
-        "n_calibration",
+        "inference train images",
         "Siamese",
         "Siamese head",
         "Siamese n_aug",
+        "Siamese source",
         "CNN/MLP",
         "CNN/head",
         "CNN/head classifier",
         "CNN/head n_aug",
+        "CNN/head source",
     ]
     df = df[[column for column in ordered_cols if column in df.columns]]
     df["fraction"] = pd.Categorical(df["fraction"], categories=_FRESH_FRACTIONS, ordered=True)
     df = df.sort_values("fraction").reset_index(drop=True)
     df["fraction"] = df["fraction"].astype(str)
     return df
+
+
+def _fresh_score_comparison_table(
+    models_df: pd.DataFrame, task: Optional[str] = None
+) -> pd.DataFrame:
+    """Compare validation MCC for retrained heads and fresh CNN/MLP runs."""
+    return _fresh_metric_comparison_table(
+        models_df,
+        model_metric="Valid MCC",
+        cnn_mlp_metric="cnn_mlp_best_mcc",
+        task=task,
+    )
 
 
 # -------------------------------------------------
@@ -653,6 +791,7 @@ def _models_dataframe_from_rows(rows: List[tuple], use_db_rank: bool) -> pd.Data
     return df.reset_index(drop=True)
 
 
+@st.cache_data(show_spinner=False)
 def _models_dataframe_from_log_tree() -> pd.DataFrame:
     """Scan logs/best_models so freshly mirrored artifacts can appear before DB sync."""
     if not allow_legacy_best_models_artifacts():
@@ -739,7 +878,36 @@ def _dataset_path_from_run_metadata(run_path: str) -> str:
     return dataset
 
 
-@st.cache_data(ttl=300, show_spinner=False)  # Cache CSV reads for 5 min
+def _progress_metrics_artifact_paths(
+    row_task: str,
+    row: pd.Series,
+) -> Tuple[str, str, str]:
+    """Resolve standard and CNN/MLP-comparison artifact layouts.
+
+    CNN/MLP comparison trials store one UUID directory beneath the run tag and
+    three independently selectable variant directories beneath that UUID.
+    """
+    uuid = _clean_str(row.get("uuid"))
+    run_tag = _clean_str(row.get("run_tag"))
+    variant = _clean_str(row.get("variant"))
+    candidates = []
+    if uuid:
+        candidates.append(os.path.join("logs", row_task, uuid))
+        if run_tag:
+            candidates.append(
+                os.path.join("logs", row_task, "cnn_mlp_compare", run_tag, uuid)
+            )
+    source_run_path = next((path for path in candidates if os.path.isdir(path)), "")
+    best_model_dir = source_run_path
+    if source_run_path and variant:
+        variant_dir = os.path.join(source_run_path, variant)
+        if os.path.isdir(variant_dir):
+            best_model_dir = variant_dir
+    artifact_id = f"{uuid}:{variant}" if uuid and variant else uuid
+    return source_run_path, best_model_dir, artifact_id
+
+
+@st.cache_data(show_spinner=False, persist="disk")  # Reuse inventory across app restarts; Refresh invalidates it.
 def _progress_manifest_models_dataframe(task: Optional[str] = None) -> pd.DataFrame:
     task_text = str(task or "").strip()
     roots = []
@@ -826,22 +994,31 @@ def _progress_manifest_models_dataframe(task: Optional[str] = None) -> pd.DataFr
             for metrics_name in metrics_names:
                 metrics_path = os.path.join(dirpath, metrics_name)
                 try:
-                    metrics_df = pd.read_csv(metrics_path, dtype=str).fillna("")
-                except Exception:
+                    with open(metrics_path, newline="", encoding="utf-8") as handle:
+                        metric_records = list(csv.DictReader(handle))
+                except (OSError, csv.Error, UnicodeError):
                     continue
-                if "status" in metrics_df.columns:
-                    metrics_df = metrics_df[metrics_df["status"].astype(str).str.lower() == "completed"]
-                if task_text and "task" in metrics_df.columns:
-                    metrics_df = metrics_df[metrics_df["task"].astype(str) == task_text]
-                for _, row in metrics_df.iterrows():
+                for row in metric_records:
+                    if row.get("status", "completed").lower() != "completed":
+                        continue
+                    if task_text and row.get("task", task_text) != task_text:
+                        continue
                     row_task = _clean_str(_first_value(row.get("task"), task_text))
                     if not row_task:
                         continue
-                    uuid = _clean_str(row.get("uuid"))
-                    source_run_path = os.path.join("logs", row_task, uuid) if uuid else ""
-                    if source_run_path and not os.path.isdir(source_run_path):
-                        source_run_path = ""
-                    log_path = _clean_str(_first_value(source_run_path, row.get("stdout_file"), row.get("log_file"), metrics_path, default=""))
+                    source_run_path, best_model_dir, artifact_id = (
+                        _progress_metrics_artifact_paths(row_task, row)
+                    )
+                    log_path = _clean_str(
+                        _first_value(
+                            best_model_dir,
+                            source_run_path,
+                            row.get("stdout_file"),
+                            row.get("log_file"),
+                            metrics_path,
+                            default="",
+                        )
+                    )
                     if not log_path:
                         continue
                     if source_run_path and not _model_artifact_matches_task(source_run_path, row_task):
@@ -860,8 +1037,11 @@ def _progress_manifest_models_dataframe(task: Optional[str] = None) -> pd.DataFr
                     )
                     rows.append(
                         {
-                            "exp ID": _clean_str(_first_value(row.get("run_tag"), row.get("exp_id"), uuid)),
+                            "exp ID": _clean_str(
+                                _first_value(row.get("run_tag"), row.get("exp_id"), row.get("uuid"))
+                            ),
                             "Trial": _clean_str(row.get("trial_index")),
+                            "Variant": _clean_str(row.get("variant")),
                             "Model Name": _clean_str(_first_value(row.get("model_name"), row.get("model"))),
                             "NSize": _clean_str(row.get("new_size")),
                             "FGSM": _clean_str(row.get("fgsm")),
@@ -872,15 +1052,15 @@ def _progress_manifest_models_dataframe(task: Optional[str] = None) -> pd.DataFr
                             "Dist_Fct": _clean_str(row.get("dist_fct")),
                             "Classif_Loss": classif_loss,
                             "N_Calibration": _clean_str(row.get("n_calibration")),
-                            "Accuracy": pd.to_numeric(pd.Series([row.get("valid_accuracy")]), errors="coerce").iloc[0],
-                            "MCC": pd.to_numeric(pd.Series([row.get("valid_mcc")]), errors="coerce").iloc[0],
-                            "Train MCC": pd.to_numeric(pd.Series([row.get("train_mcc")]), errors="coerce").iloc[0],
-                            "Valid MCC": pd.to_numeric(pd.Series([row.get("valid_mcc")]), errors="coerce").iloc[0],
-                            "Test MCC": pd.to_numeric(pd.Series([row.get("test_mcc")]), errors="coerce").iloc[0],
-                            "Train AUC": pd.to_numeric(pd.Series([row.get("train_auc")]), errors="coerce").iloc[0],
-                            "Valid AUC": pd.to_numeric(pd.Series([row.get("valid_auc")]), errors="coerce").iloc[0],
-                            "Test AUC": pd.to_numeric(pd.Series([row.get("test_auc")]), errors="coerce").iloc[0],
-                            "Valid Accuracy": pd.to_numeric(pd.Series([row.get("valid_accuracy")]), errors="coerce").iloc[0],
+                            "Accuracy": _safe_float(row.get("valid_accuracy")),
+                            "MCC": _safe_float(row.get("valid_mcc")),
+                            "Train MCC": _safe_float(row.get("train_mcc")),
+                            "Valid MCC": _safe_float(row.get("valid_mcc")),
+                            "Test MCC": _safe_float(row.get("test_mcc")),
+                            "Train AUC": _safe_float(row.get("train_auc")),
+                            "Valid AUC": _safe_float(row.get("valid_auc")),
+                            "Test AUC": _safe_float(row.get("test_auc")),
+                            "Valid Accuracy": _safe_float(row.get("valid_accuracy")),
                             "Normalize": _clean_str(row.get("normalize")),
                             "N_Neighbors": _clean_str(_first_value(row.get("knn"), row.get("n_neighbors"))),
                             "Log Path": log_path,
@@ -890,19 +1070,165 @@ def _progress_manifest_models_dataframe(task: Optional[str] = None) -> pd.DataFr
                             "valid_dataset": _clean_str(row.get("valid_dataset")),
                             "test_dataset": _clean_str(row.get("test_dataset")),
                             "split_config_key": split_key,
-                            "Artifact ID": uuid,
-                            "Best Model Dir": source_run_path or log_path,
+                            "Artifact ID": artifact_id,
+                            "Best Model Dir": best_model_dir or source_run_path or log_path,
                             "Source Run Path": source_run_path,
                             "Dataset": dataset,
                             "Source": "progress metrics",
                             "Task": row_task,
                             "Timestamp": _clean_str(row.get("timestamp")),
-                            "Batch Entropy": pd.to_numeric(pd.Series([row.get("batch_entropy_norm")]), errors="coerce").iloc[0],
-                            "Batch NMI": pd.to_numeric(pd.Series([row.get("batch_nmi")]), errors="coerce").iloc[0],
-                            "Batch ARI": pd.to_numeric(pd.Series([row.get("batch_ari")]), errors="coerce").iloc[0],
+                            "Batch Entropy": _safe_float(row.get("batch_entropy_norm")),
+                            "Batch NMI": _safe_float(row.get("batch_nmi")),
+                            "Batch ARI": _safe_float(row.get("batch_ari")),
                         }
                     )
     return pd.DataFrame(rows)
+
+
+def clear_leaderboard_data_caches() -> None:
+    """Invalidate expensive UI caches only when data really changed."""
+    _checkpoint_class_count_cached.clear()
+    _progress_manifest_models_dataframe.clear()
+    _models_dataframe_from_log_tree.clear()
+    clear_artifact_registry_caches()
+    # Functions below are resolved when this function is called.
+    _completed_runs_head_updates.clear()
+    _load_best_models_table_unfiltered.clear()
+    _repeated_holdout_summary_for_task.clear()
+    _live_repeat_progress_for_task.clear()
+    try:
+        from otitenet.app.args import clear_sidebar_data_caches
+        clear_sidebar_data_caches()
+    except Exception:
+        pass
+    try:
+        from otitenet.app.services.repeat_recommendations import clear_repeat_recommendation_cache
+        clear_repeat_recommendation_cache()
+    except Exception:
+        pass
+    for key in (
+        "calibration_metrics_cache",
+        "leaderboard_split_mcc_cache",
+        "leaderboard_n_aug_cache",
+        "leaderboard_split_config_cache",
+    ):
+        st.session_state.pop(key, None)
+
+
+@st.cache_data(show_spinner=False)
+def _completed_runs_head_updates(
+    csv_path: str,
+    _mtime_ns: int,
+    _size: int,
+    task: Optional[str],
+) -> pd.DataFrame:
+    """Load saved-head fields, keyed by selectable artifact.
+
+    The file metadata arguments deliberately participate in Streamlit's cache
+    key.  A head-training write therefore becomes visible on the next rerun
+    without waiting for the five-minute manifest cache.
+    """
+    try:
+        completed = pd.read_csv(csv_path, low_memory=False)
+    except Exception:
+        return pd.DataFrame()
+
+    if task and "task" in completed.columns:
+        completed = completed[completed["task"].astype(str) == str(task)]
+    if completed.empty or "uuid" not in completed.columns:
+        return pd.DataFrame()
+
+    completed = completed.copy()
+    variant = completed.get("variant", pd.Series("", index=completed.index)).fillna("").astype(str).str.strip()
+    uuid = completed["uuid"].fillna("").astype(str).str.strip()
+    completed["Artifact ID"] = uuid.where(variant.eq(""), uuid + ":" + variant)
+
+    rename = {
+        "train_mcc": "Train MCC",
+        "valid_mcc": "Valid MCC",
+        "test_mcc": "Test MCC",
+        "all_mcc": "All MCC",
+        "valid_accuracy": "Valid Accuracy",
+        "train_auc": "Train AUC",
+        "valid_auc": "Valid AUC",
+        "test_auc": "Test AUC",
+        "all_auc": "All AUC",
+        "best_head_config": "Head Config",
+        "best_head_name": "Head",
+        "best_head_n_aug": "Head N Aug",
+    }
+    available = [source for source in rename if source in completed.columns]
+    if not available:
+        return pd.DataFrame()
+
+    updates = completed[["Artifact ID", *available]].rename(columns=rename)
+    updates = updates[updates["Artifact ID"].astype(str).str.strip().ne("")]
+    # Later rows are the latest persistence event when a run appears more than
+    # once in the append-oriented completed-runs log.
+    return updates.drop_duplicates("Artifact ID", keep="last").reset_index(drop=True)
+
+
+def _overlay_completed_head_metrics(models_df: pd.DataFrame, task: Optional[str]) -> pd.DataFrame:
+    """Overlay newly trained head metrics onto rows loaded from progress CSVs."""
+    if models_df is None or models_df.empty:
+        return models_df
+
+    csv_path = _leaderboard_project_root() / "completed_runs_metrics.csv"
+    try:
+        stat = csv_path.stat()
+    except OSError:
+        return models_df
+
+    updates = _completed_runs_head_updates(
+        str(csv_path), stat.st_mtime_ns, stat.st_size, task
+    )
+    if updates.empty:
+        return models_df
+
+    df = models_df.copy()
+    if "Artifact ID" not in df.columns:
+        return df
+
+    updates_by_id = updates.set_index("Artifact ID")
+    artifact_ids = df["Artifact ID"].fillna("").astype(str).str.strip()
+    for column in updates_by_id.columns:
+        mapped = artifact_ids.map(updates_by_id[column])
+        populated = mapped.notna()
+        if column in {"Head", "Head Config"}:
+            populated &= mapped.astype(str).str.strip().ne("")
+        if column not in df.columns:
+            df[column] = np.nan
+        df.loc[populated, column] = mapped[populated]
+    return df
+
+
+def _overlay_progress_scores(models_df: pd.DataFrame, progress_df: pd.DataFrame) -> pd.DataFrame:
+    """Recover saved scores for exact artifacts already represented by DB rows.
+
+    The registry can contain the artifact without its test/AUC scores. Do not
+    discard its completed-run metrics merely because its path is already known.
+    Parent source-run paths are not used: CNN variants share those directories.
+    """
+    if models_df is None or models_df.empty or progress_df.empty:
+        return models_df
+    saved = progress_df[progress_df["Source"].eq("progress metrics")]
+    if saved.empty:
+        return models_df
+    saved = saved.drop_duplicates("Log Path", keep="last").set_index("Log Path")
+    out = models_df.copy()
+    paths = out["Log Path"].astype(str)
+    columns = [c for c in saved.columns if c in {
+        "Artifact ID", "Source", "Accuracy", "MCC", "Dataset",
+        "Train MCC", "Valid MCC", "Test MCC", "Train AUC", "Valid AUC", "Test AUC",
+        "Valid Accuracy", "Test Accuracy",
+    } or " F1 " in c or " Recall " in c or " Precision " in c or " Support " in c]
+    for column in columns:
+        values = paths.map(saved[column])
+        populated = values.notna()
+        if column not in out.columns:
+            out[column] = pd.Series(index=out.index, dtype=values.dtype)
+        out.loc[populated, column] = values[populated]
+    return out
 
 
 def _merge_db_and_log_tree_models(db_df: pd.DataFrame, task: Optional[str] = None) -> pd.DataFrame:
@@ -936,6 +1262,7 @@ def _merge_db_and_log_tree_models(db_df: pd.DataFrame, task: Optional[str] = Non
         return out
     if out is None or out.empty:
         return manifest_df
+    out = _overlay_progress_scores(out, manifest_df)
 
     known_paths = set()
     for col in ["Log Path", "Best Model Dir", "Source Run Path"]:
@@ -984,7 +1311,7 @@ def _active_calibration_split(page_key: str | None = None) -> str:
     return str(st.session_state.get("leaderboard_calibration_split", "valid"))
 
 
-def _attach_metrics(df: pd.DataFrame, calibration_split: str = "valid") -> pd.DataFrame:
+def _attach_metrics(df: pd.DataFrame, calibration_split: str = "valid", enrich_metrics: bool = True) -> pd.DataFrame:
     df = df.copy()
     if "#" in df.columns:
         if "Registry Rank" not in df.columns:
@@ -1001,17 +1328,30 @@ def _attach_metrics(df: pd.DataFrame, calibration_split: str = "valid") -> pd.Da
             df[col] = np.nan
 
     # --- Prefer classifier head metrics from optimization cache if available ---
-    try:
-        from otitenet.app.pages.learned_embedding import _get_heads_for_model_args, args_from_model_row
-    except ImportError:
-        _get_heads_for_model_args = None
-        args_from_model_row = None
+    _get_heads_for_model_args = None
+    args_from_model_row = None
+    if enrich_metrics:
+        try:
+            from otitenet.app.pages.learned_embedding import _get_heads_for_model_args, args_from_model_row
+        except ImportError:
+            pass
 
-    for idx, row in df.iterrows():
+    # Presentation mode uses persisted scores. Recovering heads can reconstruct
+    # predictions for every candidate and belongs to an explicit opt-in action.
+    metric_rows = df if enrich_metrics else df.iloc[:0]
+    for idx, row in metric_rows.iterrows():
         log_path = row.get("Log Path")
         best_model_dir = _first_value(row.get("Best Model Dir"), row.get("best_model_dir"), log_path)
         metrics_source = str(row.get("Source", "") or "").strip().lower()
         preserve_row_metrics = metrics_source == "progress metrics"
+        row_provenance = " ".join(
+            str(_first_value(row.get(column), default=""))
+            for column in ("Dataset", "Log Path", "Best Model Dir", "Source Run Path")
+        ).lower()
+        repeated_holdout_progress = bool(
+            preserve_row_metrics
+            and re.search(r"_r\d+_holdout\d+_train0(?:p\d+)?_seed\d+", row_provenance)
+        )
         head_metrics = None
         registry_head_metrics = None
         registry_head_config = _first_value(row.get("Head Config"), row.get("best_head_config"))
@@ -1034,10 +1374,18 @@ def _attach_metrics(df: pd.DataFrame, calibration_split: str = "valid") -> pd.Da
                 "Brier": np.nan,
             }
         head_candidates = []
-        cached_head_metrics = best_cached_head_metrics_for_model_row(row.to_dict())
+        # Repeated-holdout progress rows already carry their trial metrics and
+        # can number in the hundreds.  Loading every optimization cache on each
+        # Streamlit rerun made task/tab switches take minutes.  Their aggregate
+        # table is built from prediction artifacts, so skip per-trial cache I/O.
+        cached_head_metrics = (
+            None
+            if repeated_holdout_progress
+            else best_cached_head_metrics_for_model_row(row.to_dict())
+        )
         if cached_head_metrics:
             head_candidates.append(cached_head_metrics)
-        if _get_heads_for_model_args and args_from_model_row:
+        if _get_heads_for_model_args and args_from_model_row and not repeated_holdout_progress:
             try:
                 row_for_head_lookup = row.to_dict()
                 row_for_head_lookup["Log Path"] = best_model_dir
@@ -1062,8 +1410,13 @@ def _attach_metrics(df: pd.DataFrame, calibration_split: str = "valid") -> pd.Da
             if head_config is not None:
                 df.at[idx, "Head Config"] = str(head_config)
                 df.at[idx, "Head"] = _first_value(head_metrics.get("Head"), format_classifier_config(head_config))
-            if head_metrics.get("N Aug") is not None:
-                df.at[idx, "Head N Aug"] = head_metrics.get("N Aug")
+            head_n_aug = _first_value(
+                head_metrics.get("N Aug"),
+                head_metrics.get("Head N Aug"),
+                head_metrics.get("n_aug"),
+            )
+            if head_n_aug is not None:
+                df.at[idx, "Head N Aug"] = head_n_aug
             df.at[idx, "Train MCC"] = head_metrics.get("Train MCC", head_metrics.get("train_mcc", np.nan))
             df.at[idx, "Valid MCC"] = head_metrics.get("Valid MCC", head_metrics.get("Best Valid MCC", head_metrics.get("valid_mcc", np.nan)))
             df.at[idx, "Test MCC"] = head_metrics.get("Test MCC", head_metrics.get("Best Test MCC", head_metrics.get("test_mcc", np.nan)))
@@ -1081,6 +1434,35 @@ def _attach_metrics(df: pd.DataFrame, calibration_split: str = "valid") -> pd.Da
                     if metric_name not in df.columns:
                         df[metric_name] = np.nan
                     df.at[idx, metric_name] = metric_value
+        elif preserve_row_metrics and cached_head_metrics:
+            # Progress rows remain authoritative for model/head selection, but
+            # the exact matching durable head cache may contain supplementary
+            # class metrics that completed_runs_metrics.csv does not persist.
+            row_mcc = pd.to_numeric(pd.Series([row.get("Valid MCC")]), errors="coerce").iloc[0]
+            cache_mcc = pd.to_numeric(
+                pd.Series([
+                    cached_head_metrics.get(
+                        "Valid MCC", cached_head_metrics.get("valid_mcc")
+                    )
+                ]),
+                errors="coerce",
+            ).iloc[0]
+            same_winner = (
+                pd.notna(row_mcc)
+                and pd.notna(cache_mcc)
+                and abs(float(row_mcc) - float(cache_mcc)) <= 1e-9
+            )
+            if same_winner:
+                for metric_name, metric_value in cached_head_metrics.items():
+                    if (
+                        " F1 " in metric_name
+                        or " Recall " in metric_name
+                        or " Precision " in metric_name
+                        or " Support " in metric_name
+                    ):
+                        if metric_name not in df.columns:
+                            df[metric_name] = np.nan
+                        df.at[idx, metric_name] = metric_value
         elif not preserve_row_metrics:
             # Fallback to log summary metrics
             split_metrics = get_split_mcc_metrics(log_path)
@@ -1162,7 +1544,7 @@ def _order_model_columns(df: pd.DataFrame) -> pd.DataFrame:
     df = ensure_calibration_alias_columns(df)
 
     preferred_non_metric = [
-        "Model ID", "Registry ID", "Artifact ID", "exp ID", "Trial", "Task", "N Classes", "Labels", "Model Name", "Inference Train Samples", "NSize", "FGSM", "Prototypes", "NPos", "NNeg",
+        "Model ID", "Registry ID", "Artifact ID", "exp ID", "Trial", "Variant", "Task", "N Classes", "Labels", "Model Name", "Support", "Repeat", "Inference Train Samples", "NSize", "FGSM", "Prototypes", "NPos", "NNeg",
         "DLoss", "Dist_Fct", "Classif_Loss", "N_Calibration", "Normalize",
         "N_Neighbors", "Proto_Strat", "Proto_Comp",
         "train_datasets", "valid_dataset", "test_dataset",
@@ -1185,14 +1567,21 @@ def _canonical_dataset_path(dataset_path: str) -> str:
     return canonical_dataset_path(dataset_path)
 
 
-def _filter_models_df_by_sidebar_split(models_df: pd.DataFrame, *, include_split: bool = True) -> pd.DataFrame:
+def _filter_models_df_by_sidebar_split(
+    models_df: pd.DataFrame,
+    *,
+    include_split: bool = True,
+    include_dataset: bool = True,
+) -> pd.DataFrame:
     if models_df is None or models_df.empty:
         return models_df
 
     df = models_df.copy()
     
     # Filter by dataset path if selected in sidebar
-    selected_dataset_segment = st.session_state.get("sidebar_dataset_last_key")
+    selected_dataset_segment = (
+        st.session_state.get("sidebar_dataset_last_key") if include_dataset else None
+    )
     if selected_dataset_segment and "Dataset" in df.columns:
         selected_dataset_key = _canonical_dataset_path(selected_dataset_segment)
         df = df[df["Dataset"].astype(str).map(_canonical_dataset_path) == selected_dataset_key]
@@ -1217,13 +1606,21 @@ def _filter_models_df_by_sidebar_split(models_df: pd.DataFrame, *, include_split
     return df.reset_index(drop=True)
 
 
-def load_best_models_table(
-    cursor,
+@st.cache_data(ttl=3600, show_spinner=False)
+def _load_best_models_table_unfiltered(
+    _cursor,
     task: Optional[str] = None,
     calibration_split: str = "valid",
-    include_sidebar_split: bool = True,
+    enrich_metrics: bool = False,
 ) -> pd.DataFrame:
-    rows, use_db_rank = _query_best_models(cursor)
+    """Build the expensive task table once and reuse it across UI reruns.
+
+    Streamlit ignores underscore-prefixed arguments when hashing, so the live
+    database cursor can safely be used on cache misses.  Task and calibration
+    split remain part of the cache key.  Mutating workflows explicitly clear
+    this cache through ``clear_leaderboard_data_caches``.
+    """
+    rows, use_db_rank = _query_best_models(_cursor)
     df = _models_dataframe_from_rows(rows, use_db_rank)
     df = _merge_db_and_log_tree_models(df, task=task)
     if df.empty:
@@ -1233,6 +1630,7 @@ def load_best_models_table(
     df = filter_models_df_by_task(df, task)
     if df.empty:
         return df
+    df = _overlay_completed_head_metrics(df, task)
     if "Task" in df.columns:
         keep_mask = df.apply(
             lambda row: _model_artifact_matches_task(
@@ -1245,14 +1643,33 @@ def load_best_models_table(
     if df.empty:
         return df
 
-    df = _filter_models_df_by_sidebar_split(df, include_split=include_sidebar_split)
-    if df.empty:
-        return df
-
-    df = _attach_metrics(df, calibration_split=calibration_split)
+    df = _attach_metrics(df, calibration_split=calibration_split, enrich_metrics=enrich_metrics)
     df = attach_inference_train_sample_count(df)
     df = _order_model_columns(df)
     return df
+
+
+def load_best_models_table(
+    cursor,
+    task: Optional[str] = None,
+    calibration_split: str = "valid",
+    include_sidebar_split: bool = True,
+    include_sidebar_dataset: bool = True,
+) -> pd.DataFrame:
+    """Return the cached task table with inexpensive session filters applied."""
+    df = _load_best_models_table_unfiltered(
+        cursor,
+        task=task,
+        calibration_split=calibration_split,
+        enrich_metrics=bool(st.session_state.get("leaderboard_enrich_all_metrics", False)),
+    )
+    if df is None or df.empty:
+        return df
+    return _filter_models_df_by_sidebar_split(
+        df.copy(),
+        include_split=include_sidebar_split,
+        include_dataset=include_sidebar_dataset,
+    )
 
 
 def _update_model_number_map(df: pd.DataFrame) -> None:
@@ -1280,6 +1697,8 @@ def compute_best_proto_mcc_for_args(
 ):
     """Compute the best validation MCC for a prototype strategy."""
     model, _, prototypes, _, _, data, unique_labels, unique_batches, _ = load_model_and_prototypes(_args)
+
+    from otitenet.train.train_triplet_new import TrainAE
 
     train = TrainAE(
         _args,
@@ -1384,6 +1803,8 @@ def compute_pca_for_args(_args, proto_strategies=None, proto_components=1):
         proto_strategies = [proto_strategies]
 
     model, _, prototypes, _, _, data, unique_labels, unique_batches, _ = load_model_and_prototypes(_args)
+
+    from otitenet.train.train_triplet_new import TrainAE
 
     train = TrainAE(
         _args,
@@ -1624,21 +2045,1010 @@ def compute_pca_for_args(_args, proto_strategies=None, proto_components=1):
 # Rendering sections
 # -------------------------------------------------
 
-def _render_fresh_score_comparison_table(models_df: pd.DataFrame) -> None:
-    """Render fresh original MLP scores beside the app's best saved heads."""
-    comparison_df = _fresh_score_comparison_table(models_df)
-    if comparison_df.empty:
+def _normalized_variant_value(value: Any) -> str:
+    """Normalize persisted scalar hyperparameters without dropping numeric zero."""
+    if value is None:
+        return ""
+    try:
+        if pd.isna(value):
+            return ""
+    except (TypeError, ValueError):
+        pass
+    return str(value).strip().lower()
+
+
+def _render_repeated_wide_comparison(summary: pd.DataFrame) -> None:
+    """Render the familiar one-row-per-fraction comparison using repeat means."""
+    rows = []
+    mcc = summary[summary.get("selection_metric", "").astype(str).str.lower().eq("mcc")].copy()
+    for fraction, frame in mcc.groupby("fraction", sort=True):
+        row = {"fraction": fraction}
+        for architecture, label in (("siamese", "Siamese"), ("cnn_mlp", "CNN/MLP"), ("cnn_mlp_vanilla", "CNN/MLP vanilla"), ("cnn_head", "CNN/head")):
+            match = frame[frame["architecture"].eq(architecture)]
+            if architecture == "cnn_mlp_vanilla":
+                direct = frame[frame["architecture"].eq("cnn_mlp_vanilla")].copy()
+                if not direct.empty:
+                    # These rows were created from authoritative trial metadata
+                    # in _merge_live_trial_aggregates and are already filtered.
+                    match = direct
+                else:
+                    base = frame[frame["architecture"].eq("cnn_mlp")].copy()
+
+                    def _vanilla(item):
+                        try:
+                            params = json.loads(item.get("hparams", "{}") or "{}")
+                        except (TypeError, json.JSONDecodeError):
+                            params = {}
+                        dloss = _normalized_variant_value(
+                            params.get("dloss", item.get("dloss", item.get("DLoss", "")))
+                        )
+                        fgsm = _normalized_variant_value(
+                            params.get("fgsm", item.get("fgsm", item.get("FGSM", "")))
+                        )
+                        domain_display = _normalized_variant_value(
+                            item.get("domain adaptation", item.get("CNN/MLP domain adaptation", ""))
+                        )
+                        if not dloss and domain_display in {"none", "no"}:
+                            dloss = "no"
+                        # Older aggregate CSVs omit FGSM. For an explicitly
+                        # non-adapted CNN/MLP row, omitted FGSM means default 0.
+                        return dloss in {"no", "none"} and fgsm in {"0", "0.0", "false", "no"}
+
+                    match = base[base.apply(_vanilla, axis=1)]
+            if match.empty:
+                row[label] = np.nan
+                row[f"{label} mean"] = np.nan
+                row[f"{label} sample SD"] = np.nan
+                row[f"{label} array"] = "[]"
+                row[f"{label} head"] = ""
+                continue
+            item = match.sort_values("valid_mcc_mean", ascending=False).iloc[0]
+            try:
+                params = json.loads(item.get("hparams", "{}") or "{}")
+            except (TypeError, json.JSONDecodeError):
+                params = {}
+            if not isinstance(params, dict):
+                params = {}
+            domain_loss = str(params.get("dloss", "") or "")
+            domain_labels = {
+                "no": "None",
+                "dann": "DANN (gradient reversal)",
+                "inversetriplet": "Inverse triplet",
+            }
+            row[f"{label} test mean"] = item.get("test_mcc_mean", np.nan)
+            row[f"{label} test sample SD"] = item.get("test_mcc_std", np.nan)
+            row[f"{label} test array"] = item.get("test_mcc_scores", "[]")
+            row[label] = item.get("valid_mcc_mean")
+            row[f"{label} mean"] = item.get("valid_mcc_mean")
+            row[f"{label} sample SD"] = item.get("valid_mcc_std")
+            row[f"{label} array"] = item.get("valid_mcc_scores", "[]")
+            row[f"{label} head"] = item.get("head", "")
+            row[f"{label} trial"] = item.get("trial_index", "")
+            row[f"{label} backbone"] = params.get("model_name", "")
+            row[f"{label} variant"] = params.get("variant", "")
+            row[f"{label} domain adaptation"] = domain_labels.get(domain_loss.lower(), domain_loss)
+            row[f"{label} domain weight"] = params.get("gamma", "") if domain_loss.lower() not in {"", "no"} else ""
+            row[f"{label} classification loss"] = params.get("classif_loss", "")
+            row[f"{label} normalization"] = params.get("normalize", "")
+            row[f"{label} n_aug"] = params.get("n_aug", "")
+        rows.append(row)
+    if rows:
+        st.markdown("#### Fresh models and retrained heads — five-repeat mean comparison")
+        st.caption(
+            "One row per calibration fraction. Every architecture cell comes from one shared "
+            "Optuna trial evaluated on complete R1–R5 repeats; SD, arrays, domain adaptation, "
+            "and training provenance are shown for auditability. Main scores are validation; test columns use the same selected trial."
+        )
+        st.dataframe(_arrow_safe_dataframe(pd.DataFrame(rows)), use_container_width=True, hide_index=True)
+
+
+def _parse_hparams_dict(row: pd.Series | Dict[str, Any]) -> Dict[str, Any]:
+    raw = row.get("hparams", "{}") if hasattr(row, "get") else "{}"
+    if isinstance(raw, dict):
+        return dict(raw)
+    try:
+        parsed = json.loads(raw or "{}")
+        return parsed if isinstance(parsed, dict) else {}
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return {}
+
+
+def _is_plain_cnn_transfer_baseline(row: pd.Series | Dict[str, Any]) -> bool:
+    """Strict baseline: transfer CNN + CE, with no FGSM/domain adaptation."""
+    params = _parse_hparams_dict(row)
+    architecture = _normalized_variant_value(row.get("architecture", ""))
+    variant = _normalized_variant_value(params.get("variant", row.get("variant", "")))
+    classif_loss = _normalized_variant_value(
+        params.get("classif_loss", row.get("classif_loss", row.get("Classif_Loss", "")))
+    )
+    dloss = _normalized_variant_value(
+        params.get("dloss", row.get("dloss", row.get("DLoss", "")))
+    )
+    fgsm = _normalized_variant_value(
+        params.get("fgsm", row.get("fgsm", row.get("FGSM", "")))
+    )
+    return (
+        architecture in {"cnn_mlp", "cnn_mlp_vanilla"}
+        and variant in {"cnn_transfer", ""}
+        and classif_loss in {"ce", "cross_entropy", "cross-entropy"}
+        and dloss in {"", "no", "none"}
+        and fgsm in {"", "0", "0.0", "false", "no"}
+    )
+
+
+def _comparison_method_label(row: pd.Series | Dict[str, Any]) -> str:
+    params = _parse_hparams_dict(row)
+    architecture = _normalized_variant_value(row.get("architecture", ""))
+    variant = str(params.get("variant", "") or "").strip()
+    loss = str(params.get("classif_loss", "") or "").strip()
+    dloss = str(params.get("dloss", "") or "").strip()
+    fgsm = _normalized_variant_value(params.get("fgsm", ""))
+    bits = []
+    if architecture:
+        bits.append({"cnn_mlp": "CNN", "cnn_mlp_vanilla": "CNN", "siamese": "Siamese", "cnn_head": "CNN/head"}.get(architecture, architecture))
+    if variant:
+        bits.append(variant)
+    if loss:
+        bits.append(loss)
+    if dloss and dloss.lower() not in {"no", "none"}:
+        bits.append(dloss)
+    if fgsm not in {"", "0", "0.0", "false", "no"}:
+        bits.append("FGSM")
+    return " · ".join(_unique_preserve_order(bits)) or "Other method"
+
+
+def _render_cnn_transfer_vs_rest(summary: pd.DataFrame) -> None:
+    """Compare the plain transfer-CNN baseline with the best alternative at each support fraction."""
+    if summary is None or summary.empty:
+        return
+    work = summary.copy()
+    selection = work.get("selection_metric", pd.Series("mcc", index=work.index)).astype(str).str.lower()
+    work = work[selection.eq("mcc")].copy()
+    if work.empty or "fraction" not in work.columns:
+        return
+
+    work["_valid"] = pd.to_numeric(work.get("valid_mcc_mean"), errors="coerce")
+    work["_test"] = pd.to_numeric(
+        work.get("test_mcc_mean", work.get("mcc_mean", pd.Series(np.nan, index=work.index))),
+        errors="coerce",
+    )
+    work["_baseline"] = work.apply(_is_plain_cnn_transfer_baseline, axis=1)
+
+    rows = []
+    plot_rows = []
+    fraction_order = {token: idx for idx, token in enumerate(_FRESH_FRACTIONS)}
+    fractions = sorted(work["fraction"].dropna().astype(str).unique(), key=lambda x: fraction_order.get(x, 999))
+    for fraction in fractions:
+        frame = work[work["fraction"].astype(str).eq(fraction)].copy()
+        baseline = frame[frame["_baseline"] & frame["_valid"].notna()].sort_values("_valid", ascending=False)
+        others = frame[~frame["_baseline"] & frame["_valid"].notna()].sort_values("_valid", ascending=False)
+        if baseline.empty:
+            continue
+        base = baseline.iloc[0]
+        other = others.iloc[0] if not others.empty else None
+        support_label = (
+            f"{float(fraction.replace('p', '.')) * 100:g}%"
+            if re.fullmatch(r"0(?:p\d+)?", fraction) else fraction
+        )
+        other_valid = float(other["_valid"]) if other is not None and pd.notna(other["_valid"]) else np.nan
+        other_test = float(other["_test"]) if other is not None and pd.notna(other["_test"]) else np.nan
+        base_valid = float(base["_valid"]) if pd.notna(base["_valid"]) else np.nan
+        base_test = float(base["_test"]) if pd.notna(base["_test"]) else np.nan
+        rows.append({
+            "Support": support_label,
+            "CNN transfer baseline": "CNN transfer · CE · no FGSM · no domain adaptation",
+            "Baseline validation MCC": base_valid,
+            "Baseline test MCC": base_test,
+            "Best other method": _comparison_method_label(other) if other is not None else "—",
+            "Other validation MCC": other_valid,
+            "Other test MCC": other_test,
+            "Validation Δ vs baseline": other_valid - base_valid if pd.notna(other_valid) and pd.notna(base_valid) else np.nan,
+            "Test Δ vs baseline": other_test - base_test if pd.notna(other_test) and pd.notna(base_test) else np.nan,
+        })
+        plot_rows.append({"Support": support_label, "CNN transfer": base_valid, "Best other": other_valid})
+
+    if not rows:
+        return
+
+    st.markdown("### CNN transfer baseline vs all other methods")
+    st.caption(
+        "Each support fraction is evaluated separately. The baseline is strictly transfer CNN + CE with FGSM off and no domain adaptation. "
+        "The comparison method is selected independently within that fraction by validation MCC; test MCC is only reported afterward for the same selected method."
+    )
+    st.dataframe(_arrow_safe_dataframe(pd.DataFrame(rows)), use_container_width=True, hide_index=True)
+
+    plot_df = pd.DataFrame(plot_rows).set_index("Support")
+    if not plot_df.empty:
+        c1, c2 = st.columns(2)
+        with c1:
+            st.markdown("**Validation MCC by support fraction**")
+            st.bar_chart(plot_df[["CNN transfer", "Best other"]])
+        with c2:
+            test_df = pd.DataFrame(rows).set_index("Support")[["Baseline test MCC", "Other test MCC"]]
+            test_df = test_df.rename(columns={"Baseline test MCC": "CNN transfer", "Other test MCC": "Best other"})
+            st.markdown("**Test MCC of the validation-selected methods**")
+            st.bar_chart(test_df)
+
+    st.markdown("#### Fraction-by-fraction two-column view")
+    for row in rows:
+        st.markdown(f"**Support {row['Support']}**")
+        left, right = st.columns(2)
+        with left:
+            st.markdown("**CNN transfer baseline**")
+            st.metric("Validation MCC", _safe_metric(row["Baseline validation MCC"], 3))
+            st.metric("Test MCC", _safe_metric(row["Baseline test MCC"], 3))
+        with right:
+            st.markdown("**Best of the rest**")
+            st.caption(str(row["Best other method"]))
+            st.metric("Validation MCC", _safe_metric(row["Other validation MCC"], 3), delta=_safe_metric(row["Validation Δ vs baseline"], 3))
+            st.metric("Test MCC", _safe_metric(row["Other test MCC"], 3), delta=_safe_metric(row["Test Δ vs baseline"], 3))
+
+
+def _merge_live_trial_aggregates(summary: pd.DataFrame, task: Optional[str]) -> pd.DataFrame:
+    """Add complete active-scenario trial means before the launcher closes the scenario."""
+    live = _live_repeat_progress_for_task(task)
+    if live.empty or "event" not in live or "completed_scores" not in live:
+        return summary
+    rows = []
+    for (tag, trial), frame in live[live["event"].astype(str).eq("trial_aggregate")].groupby(["run_tag", "trial_index"]):
+        item = frame.iloc[-1]
+        try:
+            scores = json.loads(item.get("completed_scores", "[]"))
+        except (TypeError, json.JSONDecodeError):
+            scores = []
+        if len(scores) != 5:
+            continue
+        match = re.search(r"_P(0p\d+)", str(tag))
+        if not match:
+            continue
+        phase = "cnn_mlp" if "CNN_MLP" in str(tag) else "siamese" if "SIAMESE" in str(tag) else None
+        if phase:
+            raw_hparams = item.get("hparams", "{}")
+            try:
+                parsed_hparams = json.loads(raw_hparams) if isinstance(raw_hparams, str) else dict(raw_hparams or {})
+            except (TypeError, ValueError, json.JSONDecodeError):
+                parsed_hparams = {}
+            stable_keys = {
+                "model_name", "variant", "lr", "wd", "optimizer_type", "label_smoothing",
+                "classif_loss", "dloss", "gamma", "dist_fct", "dmargin", "fgsm",
+                "epsilon", "normalize", "n_aug", "bs", "new_size",
+            }
+            stable_hparams = {key: value for key, value in parsed_hparams.items() if key in stable_keys}
+            aggregate_row = {
+                "architecture": phase, "fraction": match.group(1), "selection_metric": "mcc",
+                "valid_mcc_mean": float(np.mean(scores)), "valid_mcc_std": float(np.std(scores, ddof=1)),
+                "valid_mcc_scores": json.dumps(scores), "head": "",
+                "trial_index": int(float(trial)), "hparams": json.dumps(stable_hparams, sort_keys=True),
+            }
+            rows.append(aggregate_row)
+            # Preserve the best no-domain-adaptation/no-FGSM stream separately;
+            # broad CNN/MLP deduplication may otherwise discard it when a DANN
+            # trial has the highest overall mean.
+            if phase == "cnn_mlp":
+                dloss = _normalized_variant_value(parsed_hparams.get("dloss", ""))
+                fgsm = _normalized_variant_value(parsed_hparams.get("fgsm", ""))
+                if dloss in {"no", "none"} and fgsm in {"0", "0.0", "false", "no"}:
+                    vanilla_row = dict(aggregate_row)
+                    vanilla_row["architecture"] = "cnn_mlp_vanilla"
+                    rows.append(vanilla_row)
+    if not rows:
+        return summary
+    live_df = pd.DataFrame(rows).sort_values("valid_mcc_mean", ascending=False).drop_duplicates(
+        ["architecture", "fraction", "selection_metric"]
+    )
+    keys = ["architecture", "fraction", "selection_metric"]
+    return pd.concat([summary, live_df[~live_df.set_index(keys).index.isin(summary.set_index(keys).index)]], ignore_index=True, sort=False)
+
+
+def _audited_comparisons_for_task(task):
+    # Share the exact same expensive ledger parse used by sidebar ranking.
+    from otitenet.app.services.repeat_recommendations import _collect_comparisons_cached
+    return _collect_comparisons_cached(str(Path.cwd()), str(task))
+
+
+def _render_fresh_score_comparison_table(
+    models_df: pd.DataFrame, task: Optional[str] = None
+) -> None:
+    """Render MCC/AUC winners and their companion binary validation metrics."""
+    st.subheader("Fresh models and retrained heads")
+
+    from otitenet.app.components.experiment_comparison import render_experiment_comparison
+    candidates, rejected = _audited_comparisons_for_task(task)
+    if not candidates.empty:
+        render_experiment_comparison(candidates, rejected)
+        return
+
+    # Repeated holdouts must be selected within each repeat and then summarized;
+    # selecting one global best run would leak split luck into the result.  The
+    # collector's task-scoped output is therefore the primary table for these
+    # experiments, including while a long launch is still partially complete.
+    repeated_summary, _ = _repeated_holdout_summary_for_task(task)
+    if not repeated_summary.empty:
+        comparison_summary = _merge_live_trial_aggregates(repeated_summary, task)
+        _render_repeated_wide_comparison(comparison_summary)
+        _render_cnn_transfer_vs_rest(comparison_summary)
+        _render_repeated_holdout_summary(task, models_df=models_df)
+        return
+    if task and ("holdout" in str(task).lower() or "meta-hpo" in str(task).lower()):
+        st.warning(
+            "The repeated-holdout aggregate is not available yet. The legacy comparison "
+            "table is disabled here because it reports a best individual repeat rather than "
+            "the required five-repeat mean."
+        )
+        return
+
+    metric_specs = [
+        ("MCC", "Valid MCC", "cnn_mlp_best_mcc", "Valid MCC"),
+        ("AUC", "Valid AUC", None, "Valid AUC"),
+        (
+            "Sensitivity—best AUC",
+            "Valid Recall NotNormal",
+            None,
+            "Valid AUC",
+        ),
+        (
+            "Specificity—best AUC",
+            "Valid Recall Normal",
+            None,
+            "Valid AUC",
+        ),
+        (
+            "Sensitivity—best MCC",
+            "Valid Recall NotNormal",
+            "cnn_mlp_valid_sensitivity",
+            "Valid MCC",
+        ),
+        (
+            "Specificity—best MCC",
+            "Valid Recall Normal",
+            "cnn_mlp_valid_specificity",
+            "Valid MCC",
+        ),
+    ]
+    comparison_tables = {
+        label: _fresh_metric_comparison_table(
+            models_df,
+            model_metric,
+            cnn_mlp_metric,
+            selection_metric=selection_metric,
+            task=task,
+        )
+        for label, model_metric, cnn_mlp_metric, selection_metric in metric_specs
+    }
+    if comparison_tables["MCC"].empty:
         st.info("Fresh-model comparison data were not found yet.")
         return
 
-    st.subheader("Fresh models and retrained heads")
     st.caption(
-        "Validation MCC only; validation and test datasets must both be `inference`. "
+        "Validation metrics. The MCC views report the model selected by highest validation MCC; "
+        "the AUC views report the model selected by highest validation AUC within each "
+        "fraction/architecture cell. Sensitivity and specificity are reported for those selected "
+        "models and are never selection criteria. Validation and test datasets must both be `inference`. "
+        "`inference train images` is the exact number of inference-set images added "
+        "to training (`0p0` = 0); source IDs identify the winning run and make "
+        "cross-fraction provenance auditable. "
         "`Siamese` and `CNN/head` come from the app's Top Models / saved-head metrics. "
+        "For a Siamese run without retrained-head metadata, the original inference "
+        "head is shown and `n_aug` is `0`. "
         "`CNN/MLP` comes from the fresh-run CSV where MLP was the original head. "
-        "A model is CNN when `Classif_Loss=ce` and `Dist_Fct=none`; all other rows are Siamese."
+        "A model is CNN when `Classif_Loss=ce` and `Dist_Fct=none`; all other rows are Siamese. "
+        "For the binary views, `NotNormal` is positive: sensitivity is the true-positive rate "
+        "(`1 - false-negative rate`) and specificity is the true-negative rate "
+        "(`1 - false-positive rate`). A blank value means that metric was not saved; in particular, "
+        "the original CNN/MLP artifacts saved hard predictions but not probabilities, so an AUC-selected "
+        "CNN/MLP winner and its companion metrics cannot be reconstructed reliably."
     )
-    st.dataframe(_arrow_safe_dataframe(comparison_df), use_container_width=True, hide_index=True)
+    tabs = st.tabs([label for label, _, _, _ in metric_specs])
+    for tab, (label, _, _, _) in zip(tabs, metric_specs):
+        with tab:
+            st.dataframe(
+                _arrow_safe_dataframe(comparison_tables[label]),
+                use_container_width=True,
+                hide_index=True,
+            )
+
+
+def _load_fresh_score_comparison_models(cursor, task: Optional[str]) -> pd.DataFrame:
+    """Load every fraction candidate for one task, ignoring sidebar path filters."""
+    return load_best_models_table(
+        cursor,
+        task=task,
+        calibration_split="valid",
+        include_sidebar_split=False,
+        include_sidebar_dataset=False,
+    )
+
+
+@st.cache_data(show_spinner=False)
+def _repeated_holdout_summary_for_task(task: Optional[str]) -> Tuple[pd.DataFrame, Optional[Path]]:
+    """Load the newest task-matched repeated-holdout aggregate, if available."""
+    if not task:
+        return pd.DataFrame(), None
+    candidates: List[Tuple[float, Path]] = []
+    task_contexts: List[Tuple[float, Path]] = []
+    for context_path in Path("paper_outputs").glob("*/run_*/run_context.json"):
+        try:
+            context = json.loads(context_path.read_text())
+        except (OSError, json.JSONDecodeError):
+            continue
+        if str(context.get("task", "")) != str(task):
+            continue
+        if int(context.get("n_repeats", 0) or 0) > 1 and context.get("fractions"):
+            task_contexts.append((context_path.stat().st_mtime, context_path))
+        experiment_root = context_path.parents[1]
+        for directory in (experiment_root / "final_results", experiment_root / "partial_audit"):
+            summary_path = directory / "summary_scores.csv"
+            if summary_path.exists():
+                candidates.append((summary_path.stat().st_mtime, summary_path))
+    if not candidates:
+        # Do not fall through to the legacy single-best-repeat table while a
+        # repeated-holdout task is still running. Return planned cells so the
+        # UI shows coverage as pending and keeps aggregate metrics blank.
+        if task_contexts:
+            _, context_path = max(task_contexts)
+            try:
+                payload = json.loads(context_path.read_text())
+            except (OSError, json.JSONDecodeError):
+                return pd.DataFrame(), context_path
+            phase_map = {"siamese": "siamese", "cnn_mlp": "cnn_mlp"}
+            contract = {
+                "expected_repeats": int(payload.get("n_repeats", 0) or 0),
+                "fractions": [str(value) for value in payload.get("fractions", [])],
+                "architectures": [
+                    phase_map.get(str(value).lower(), str(value).lower())
+                    for value in payload.get("phase_order", [])
+                ],
+            }
+            rows = []
+            missing = json.dumps(list(range(1, contract["expected_repeats"] + 1)))
+            for architecture in contract["architectures"]:
+                for fraction in contract["fractions"]:
+                    for selection_metric in ("mcc", "auc"):
+                        rows.append({
+                            "architecture": architecture,
+                            "fraction": fraction,
+                            "selection_metric": selection_metric,
+                            "n_repeats": 0,
+                            "expected_repeats": contract["expected_repeats"],
+                            "completed_repeat_ids": "[]",
+                            "missing_repeat_ids": missing,
+                            "head": "Pending",
+                            "head_by_repeat": "{}",
+                            "head_n_aug_by_repeat": "{}",
+                            "source_by_repeat": "{}",
+                            "hparams": "{}",
+                            "hparams_by_repeat": "{}",
+                            "inference_train_images": "[]",
+                        })
+            return pd.DataFrame(rows), context_path
+        return pd.DataFrame(), None
+    path = max(candidates)[1]
+    try:
+        return pd.read_csv(path), path
+    except Exception:
+        return pd.DataFrame(), path
+
+
+@st.cache_data(show_spinner=False)
+def _live_repeat_progress_for_task(task: Optional[str]) -> pd.DataFrame:
+    # Load live repeat/trial events written by the training entrypoints.
+    if not task:
+        return pd.DataFrame()
+    root = Path("logs") / "progresses" / str(task) / "csv"
+    if not root.is_dir():
+        return pd.DataFrame()
+    frames = []
+    for progress_path in sorted(root.glob("*_repeat_progress.csv"), key=lambda p: p.stat().st_mtime):
+        try:
+            frame = pd.read_csv(progress_path)
+        except (OSError, pd.errors.ParserError, pd.errors.EmptyDataError):
+            continue
+        if not frame.empty:
+            frame["progress_file"] = str(progress_path)
+            frames.append(frame)
+    if not frames:
+        return pd.DataFrame()
+    return pd.concat(frames, ignore_index=True, sort=False)
+
+
+def _repeated_holdout_contract(path: Optional[Path]) -> Dict[str, Any]:
+    if path is None:
+        return {"expected_repeats": 0, "fractions": [], "architectures": []}
+    if path.name == "run_context.json":
+        contexts = [path]
+    else:
+        experiment_root = path.parent.parent
+        contexts = sorted(experiment_root.glob("run_*/run_context.json"))
+    for context_path in reversed(contexts):
+        try:
+            payload = json.loads(context_path.read_text())
+        except (OSError, json.JSONDecodeError):
+            continue
+        phase_map = {"siamese": "siamese", "cnn_mlp": "cnn_mlp"}
+        return {
+            "expected_repeats": int(payload.get("n_repeats", 0) or 0),
+            "fractions": [str(value) for value in payload.get("fractions", [])],
+            "architectures": [
+                phase_map.get(str(value).lower(), str(value).lower())
+                for value in payload.get("phase_order", [])
+            ],
+        }
+    return {"expected_repeats": 0, "fractions": [], "architectures": []}
+
+
+def _with_planned_repeated_holdout_cells(
+    summary: pd.DataFrame, path: Optional[Path]
+) -> Tuple[pd.DataFrame, int]:
+    """Add pending planned cells so absent architectures are visible."""
+    contract = _repeated_holdout_contract(path)
+    expected = int(contract.get("expected_repeats", 0) or 0)
+    if expected <= 0 and "expected_repeats" in summary:
+        values = pd.to_numeric(summary["expected_repeats"], errors="coerce").dropna()
+        expected = int(values.max()) if not values.empty else 0
+    if expected <= 0 and "n_repeats" in summary:
+        values = pd.to_numeric(summary["n_repeats"], errors="coerce").dropna()
+        expected = int(values.max()) if not values.empty else 0
+
+    architectures = list(contract.get("architectures", []))
+    architectures.extend(summary.get("architecture", pd.Series(dtype=object)).dropna().astype(str).tolist())
+    architectures = _unique_preserve_order(architectures)
+    fractions = list(contract.get("fractions", []))
+    fractions.extend(summary.get("fraction", pd.Series(dtype=object)).dropna().astype(str).tolist())
+    fractions = _unique_preserve_order(fractions)
+    selections = summary.get("selection_metric", pd.Series(["mcc", "auc"])).dropna().astype(str).tolist()
+    selections = _unique_preserve_order(selections or ["mcc", "auc"])
+    if not architectures or not fractions:
+        return summary.copy(), expected
+
+    planned = pd.DataFrame(
+        [
+            {"architecture": architecture, "fraction": fraction, "selection_metric": selection}
+            for architecture in architectures
+            for fraction in fractions
+            for selection in selections
+        ]
+    )
+    merged = planned.merge(
+        summary,
+        on=["architecture", "fraction", "selection_metric"],
+        how="left",
+    )
+    merged["n_repeats"] = pd.to_numeric(merged.get("n_repeats"), errors="coerce").fillna(0).astype(int)
+    if "expected_repeats" not in merged:
+        merged["expected_repeats"] = expected
+    else:
+        merged["expected_repeats"] = pd.to_numeric(
+            merged["expected_repeats"], errors="coerce"
+        ).fillna(expected).astype(int)
+    merged["expected_repeats"] = merged["expected_repeats"].where(
+        merged["expected_repeats"].gt(0), expected
+    )
+    pending_defaults = {
+        "completed_repeat_ids": "[]",
+        "missing_repeat_ids": json.dumps(list(range(1, expected + 1))),
+        "head": "Pending",
+        "head_by_repeat": "{}",
+        "head_n_aug_by_repeat": "{}",
+        "source_by_repeat": "{}",
+        "inference_train_images": "[]",
+        "hparams": "{}",
+        "hparams_by_repeat": "{}",
+    }
+    for column, default in pending_defaults.items():
+        if column not in merged:
+            merged[column] = default
+        else:
+            merged[column] = merged[column].where(merged[column].notna(), default)
+    return merged, expected
+
+
+def _support_token_for_model_row(row: pd.Series) -> Optional[str]:
+    value = support_fraction_from_model_row(row)
+    if value is None or not np.isfinite(value):
+        return None
+    lookup = {0.0: "0p0", 0.02: "0p02", 0.05: "0p05", 0.1: "0p1", 0.25: "0p25", 0.5: "0p5"}
+    for fraction, token in lookup.items():
+        if abs(float(value) - fraction) < 1e-9:
+            return token
+    return str(float(value)).replace(".", "p")
+
+
+def _saved_head_repeated_holdout_summary(
+    models_df: pd.DataFrame, expected_repeats: int, *, saved_only: bool = True
+) -> pd.DataFrame:
+    """Aggregate saved/recalculated heads after validation-only selection per repeat."""
+    candidates = _saved_head_model_rows(models_df) if saved_only else models_df.copy()
+    if candidates.empty:
+        return pd.DataFrame()
+    candidates = candidates.copy()
+    candidates["_fraction"] = candidates.apply(_support_token_for_model_row, axis=1)
+    candidates["_repeat"] = candidates.apply(repeat_from_model_row, axis=1)
+    candidates["_fold"] = candidates.apply(fold_from_model_row, axis=1)
+    candidates["_architecture"] = candidates.apply(
+        lambda row: (
+            # ``classif_loss=ce`` and ``dist_fct=none`` identifies a
+            # CNN-style classifier, but does not by itself identify the
+            # separate CNN/MLP experiment.  Siamese runs can have the same
+            # loss settings while retaining KNN (or another) as their head.
+            # Only an actual MLP head belongs to the CNN/MLP architecture.
+            "cnn_mlp" if _is_cnn_model_row(row) and _is_mlp_head_row(row)
+            else ("cnn_head" if _is_cnn_model_row(row) else "siamese")
+        ),
+        axis=1,
+    )
+    candidates = candidates[
+        candidates["_fraction"].notna()
+        & pd.to_numeric(candidates["_repeat"], errors="coerce").notna()
+        & pd.to_numeric(candidates["_fold"], errors="coerce").notna()
+    ].copy()
+    if candidates.empty:
+        return pd.DataFrame()
+    candidates["_repeat"] = pd.to_numeric(candidates["_repeat"], errors="coerce").astype(int)
+    candidates["_fold"] = pd.to_numeric(candidates["_fold"], errors="coerce").astype(int)
+
+    selected_rows: List[Dict[str, Any]] = []
+    metric_columns = {
+        "mcc": ("Valid MCC", "Test MCC"),
+        "auc": ("Valid AUC", "Test AUC"),
+    }
+    for selection_name, (selection_column, _) in metric_columns.items():
+        if selection_column not in candidates:
+            continue
+        for (architecture, fraction, repeat, fold), frame in candidates.groupby(
+            ["_architecture", "_fraction", "_repeat", "_fold"], sort=True
+        ):
+            winner = _best_row_by_metric(frame, selection_column)
+            if winner is None:
+                continue
+            selected_rows.append({
+                "architecture": architecture,
+                "fraction": fraction,
+                "selection_metric": selection_name,
+                "repeat": int(repeat),
+                "fold": int(fold),
+                "n_calibration": _first_value(
+                    winner.get("Inference Train Samples"),
+                    winner.get("N_Calibration"),
+                    winner.get("n_calibration"),
+                ),
+                "head": _first_value(
+                    winner.get("Head"), winner.get("Head Config"),
+                    top_models_head_label(winner.to_dict(), argparse.Namespace()),
+                    default="",
+                ),
+                "head_n_aug": _first_value(winner.get("Head N Aug"), winner.get("N Aug"), default=0),
+                "source": _source_run_id(winner),
+                "valid_mcc": pd.to_numeric(
+                    pd.Series([winner.get("Valid MCC")]), errors="coerce"
+                ).iloc[0],
+                "valid_auc": pd.to_numeric(
+                    pd.Series([winner.get("Valid AUC")]), errors="coerce"
+                ).iloc[0],
+                "valid_sensitivity": pd.to_numeric(
+                    pd.Series([winner.get("Valid Recall NotNormal")]), errors="coerce"
+                ).iloc[0],
+                "valid_specificity": pd.to_numeric(
+                    pd.Series([winner.get("Valid Recall Normal")]), errors="coerce"
+                ).iloc[0],
+                "mcc": pd.to_numeric(pd.Series([winner.get("Test MCC")]), errors="coerce").iloc[0],
+                "auc": pd.to_numeric(pd.Series([winner.get("Test AUC")]), errors="coerce").iloc[0],
+                "sensitivity": pd.to_numeric(
+                    pd.Series([winner.get("Test Recall NotNormal")]), errors="coerce"
+                ).iloc[0],
+                "specificity": pd.to_numeric(
+                    pd.Series([winner.get("Test Recall Normal")]), errors="coerce"
+                ).iloc[0],
+            })
+    selected = pd.DataFrame(selected_rows)
+    if selected.empty:
+        return selected
+
+    rows: List[Dict[str, Any]] = []
+    for keys, frame in selected.groupby(
+        ["architecture", "fraction", "selection_metric"], sort=True
+    ):
+        ordered = frame.sort_values("repeat")
+        repeat_ids = ordered["repeat"].astype(int).tolist()
+        repeat_ids = sorted(set(repeat_ids))
+        expected = int(expected_repeats or max(repeat_ids, default=0))
+        # A reconstructed result is eligible only when every planned repeat
+        # is present.  Partial rows (for example R1/R2 with R3-R5 missing)
+        # must not appear as competitors or be mistaken for completed output.
+        if expected <= 0 or len(ordered) != expected or repeat_ids != list(range(1, expected + 1)):
+            continue
+        required_columns = [
+            f"{split}_{metric}"
+            for split in ("valid", "test")
+            for metric in ("mcc", "auc", "sensitivity", "specificity")
+        ]
+        if any(
+            column not in ordered
+            or pd.to_numeric(ordered[column], errors="coerce").notna().sum() != expected
+            for column in required_columns
+        ):
+            continue
+        row: Dict[str, Any] = {
+            "architecture": keys[0],
+            "fraction": keys[1],
+            "selection_metric": keys[2],
+            "n_repeats": len(set(repeat_ids)),
+            "expected_repeats": expected,
+            "completed_repeat_ids": json.dumps(repeat_ids),
+            "missing_repeat_ids": json.dumps(
+                [repeat for repeat in range(1, expected + 1) if repeat not in repeat_ids]
+            ),
+            "inference_train_images": json.dumps(
+                pd.to_numeric(ordered["n_calibration"], errors="coerce").dropna().astype(int).tolist()
+            ),
+            "head": ordered["head"].iloc[0] if ordered["head"].nunique() == 1 else "Mixed",
+            "n_fold_evaluations": int(len(ordered)),
+            "fold_ids": json.dumps(
+                [f"R{int(item.repeat)}F{int(item.fold)}" for item in ordered.itertuples(index=False)]
+            ),
+            "head_by_fold": json.dumps(
+                {
+                    f"R{int(item.repeat)}F{int(item.fold)}": str(item.head)
+                    for item in ordered.itertuples(index=False)
+                },
+                sort_keys=True,
+            ),
+            "source_by_fold": json.dumps(
+                {
+                    f"R{int(item.repeat)}F{int(item.fold)}": str(item.source)
+                    for item in ordered.itertuples(index=False)
+                },
+                sort_keys=True,
+            ),
+        }
+        repeat_heads = ordered.groupby("repeat")["head"].agg(
+            lambda values: " | ".join(sorted(set(map(str, values))))
+        )
+        repeat_n_aug = ordered.groupby("repeat")["head_n_aug"].agg(
+            lambda values: " | ".join(sorted(set(str(int(float(value or 0))) for value in values)))
+        )
+        repeat_sources = ordered.groupby("repeat")["source"].agg(
+            lambda values: " | ".join(sorted(set(map(str, values))))
+        )
+        row["head_by_repeat"] = json.dumps(
+            {f"R{int(repeat)}": value for repeat, value in repeat_heads.items()}, sort_keys=True
+        )
+        row["head_n_aug_by_repeat"] = json.dumps(
+            {f"R{int(repeat)}": value for repeat, value in repeat_n_aug.items()}, sort_keys=True
+        )
+        row["source_by_repeat"] = json.dumps(
+            {f"R{int(repeat)}": value for repeat, value in repeat_sources.items()}, sort_keys=True
+        )
+        for metric in ("mcc", "auc", "sensitivity", "specificity"):
+            for split_prefix, source_column in (
+                ("valid", f"valid_{metric}"),
+                ("test", metric),
+            ):
+                fold_values = pd.to_numeric(
+                    ordered[source_column], errors="coerce"
+                ).dropna().astype(float).tolist()
+                row[f"{split_prefix}_{metric}_fold_scores"] = json.dumps(fold_values)
+                row[f"{split_prefix}_{metric}_fold_mean"] = (
+                    float(np.mean(fold_values)) if fold_values else np.nan
+                )
+                row[f"{split_prefix}_{metric}_fold_std"] = (
+                    float(np.std(fold_values, ddof=1)) if len(fold_values) > 1 else np.nan
+                )
+                repeat_values = pd.to_numeric(
+                    ordered.groupby("repeat")[source_column].mean(), errors="coerce"
+                ).dropna().astype(float).tolist()
+                row[f"{split_prefix}_{metric}_scores"] = json.dumps(repeat_values)
+                row[f"{split_prefix}_{metric}_mean"] = (
+                    float(np.mean(repeat_values)) if repeat_values else np.nan
+                )
+                row[f"{split_prefix}_{metric}_std"] = (
+                    float(np.std(repeat_values, ddof=1)) if len(repeat_values) > 1 else np.nan
+                )
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def _repeated_holdout_display(summary: pd.DataFrame, *, final_only: bool = True) -> pd.DataFrame:
+    metric_labels = {
+        "mcc": "MCC",
+        "auc": "AUC",
+        "sensitivity": "Sensitivity",
+        "specificity": "Specificity",
+    }
+    architecture = summary.get("architecture", pd.Series(index=summary.index, dtype=object))
+    architecture = architecture.astype(str).replace({
+        "siamese": "Siamese",
+        "cnn_mlp": "CNN/MLP",
+        "cnn_head": "CNN/head",
+    })
+    selection = summary.get("selection_metric", pd.Series(index=summary.index, dtype=object))
+    selection = selection.astype(str).str.upper()
+    support = summary.get("fraction", pd.Series(index=summary.index, dtype=object))
+    support = support.astype(str).map(
+        lambda value: f"{float(value.replace('p', '.')) * 100:g}%"
+        if re.fullmatch(r"0(?:p\d+)?", value) else value
+    )
+    completed = pd.to_numeric(summary.get("n_repeats"), errors="coerce").fillna(0).astype(int)
+    expected = pd.to_numeric(summary.get("expected_repeats"), errors="coerce").fillna(completed).astype(int)
+    is_complete = expected.gt(0) & completed.ge(expected)
+    missing = summary.get("missing_repeat_ids", pd.Series([""] * len(summary), index=summary.index))
+    output = pd.DataFrame({
+        "Architecture": architecture,
+        "Support": support,
+        "Selected by": selection,
+        "Repeat coverage": [f"{done}/{planned}" for done, planned in zip(completed, expected)],
+        "Status": np.where(is_complete, "Complete", "Partial / pending"),
+        "Missing repeats": missing,
+        "Fold evaluations": pd.to_numeric(
+            summary.get("n_fold_evaluations", completed), errors="coerce"
+        ).fillna(0).astype(int),
+        "Fold IDs": summary.get("fold_ids", pd.Series("[]", index=summary.index)),
+        "Head": summary.get("head"),
+        "Head by repeat": summary.get("head_by_repeat"),
+        "Head by fold": summary.get("head_by_fold"),
+        "Head n_aug by repeat": summary.get("head_n_aug_by_repeat"),
+        "Source by repeat": summary.get("source_by_repeat"),
+        "Source by fold": summary.get("source_by_fold"),
+        "HParams": summary.get("hparams", pd.Series("{}", index=summary.index)),
+        "HParams by repeat": summary.get("hparams_by_repeat", pd.Series("{}", index=summary.index)),
+        "Inference train images": summary.get("inference_train_images"),
+    })
+    for metric, label in metric_labels.items():
+        for split_prefix, split_label in (("valid", "Validation"), ("test", "Test")):
+            # Older summary files exposed test metrics without a test_ prefix.
+            mean_column = f"{split_prefix}_{metric}_mean"
+            std_column = f"{split_prefix}_{metric}_std"
+            scores_column = f"{split_prefix}_{metric}_scores"
+            if split_prefix == "test":
+                mean_column = mean_column if mean_column in summary else f"{metric}_mean"
+                std_column = std_column if std_column in summary else f"{metric}_std"
+                scores_column = scores_column if scores_column in summary else f"{metric}_scores"
+            mean = pd.to_numeric(
+                summary.get(mean_column, pd.Series(np.nan, index=summary.index)),
+                errors="coerce",
+            )
+            std = pd.to_numeric(
+                summary.get(std_column, pd.Series(np.nan, index=summary.index)),
+                errors="coerce",
+            )
+            output[f"{split_label} {label} mean"] = mean
+            output[f"{split_label} {label} sample SD"] = std
+            output[f"{split_label} {label} array"] = summary.get(
+                scores_column, pd.Series("[]", index=summary.index)
+            )
+            fold_mean = pd.to_numeric(
+                summary.get(
+                    f"{split_prefix}_{metric}_fold_mean",
+                    pd.Series(np.nan, index=summary.index),
+                ),
+                errors="coerce",
+            )
+            fold_std = pd.to_numeric(
+                summary.get(
+                    f"{split_prefix}_{metric}_fold_std",
+                    pd.Series(np.nan, index=summary.index),
+                ),
+                errors="coerce",
+            )
+            output[f"{split_label} {label} fold mean"] = fold_mean
+            output[f"{split_label} {label} fold sample SD"] = fold_std
+            output[f"{split_label} {label} fold array"] = summary.get(
+                f"{split_prefix}_{metric}_fold_scores",
+                pd.Series("[]", index=summary.index),
+            )
+    return output
+
+
+def _render_repeated_holdout_summary(
+    task: Optional[str], models_df: Optional[pd.DataFrame] = None
+) -> None:
+    live_progress = _live_repeat_progress_for_task(task)
+    if not live_progress.empty:
+        st.subheader("Live repeated-holdout progress")
+        live_columns = [
+            "timestamp", "run_tag", "event", "trial_index", "total_trials",
+            "repeat_index", "repeat_seed", "repeat_score", "completed_mean",
+            "completed_scores", "hparams", "run_dir",
+        ]
+        live_columns = [column for column in live_columns if column in live_progress.columns]
+        aggregate_progress = live_progress[
+            live_progress["event"].astype(str).eq("trial_aggregate")
+        ].copy()
+        repeat_events = live_progress[
+            live_progress["event"].astype(str).eq("repeat_completed")
+        ].copy()
+        completed_trials = (
+            int(aggregate_progress["trial_index"].nunique())
+            if "trial_index" in aggregate_progress
+            else 0
+        )
+        partial_trials = (
+            int(repeat_events["trial_index"].nunique()) - completed_trials
+            if "trial_index" in repeat_events
+            else 0
+        )
+        st.caption(
+            f"Showing {completed_trials} trial(s) with all 5/5 repeats completed"
+            + (f"; {max(0, partial_trials)} trial(s) still partial." if partial_trials else ".")
+            + " Partial trials are excluded from this table."
+        )
+        live_view = aggregate_progress[live_columns].copy()
+        if live_view.empty:
+            st.info("No complete five-repeat trials yet.")
+        else:
+            st.dataframe(
+                _arrow_safe_dataframe(live_view.tail(100)),
+                use_container_width=True,
+                hide_index=True,
+            )
+
+    summary, path = _repeated_holdout_summary_for_task(task)
+    if summary.empty:
+        if task and "holdout" in task.lower():
+            st.info(
+                "Repeated-holdout mean, sample SD, and score arrays will appear here "
+                "as task-matched repeat summaries become available. Legacy/global CSV "
+                "scores are intentionally not mixed into this task."
+            )
+        return
+    summary, expected_repeats = _with_planned_repeated_holdout_cells(summary, path)
+    # Reconstruct completed fresh-run winners directly from task-scoped rows
+    # when the launcher has not yet written summary_scores.csv.
+    fresh_live = _saved_head_repeated_holdout_summary(
+        models_df if models_df is not None else pd.DataFrame(),
+        expected_repeats,
+        saved_only=False,
+    )
+    if not fresh_live.empty:
+        _keys = ["architecture", "fraction", "selection_metric"]
+        summary = pd.concat([
+            summary[~summary.set_index(_keys).index.isin(fresh_live.set_index(_keys).index)],
+            fresh_live,
+        ], ignore_index=True, sort=False)
+    output = _repeated_holdout_display(summary)
+    st.subheader("Aggregate summary")
+    st.dataframe(_arrow_safe_dataframe(output), use_container_width=True, hide_index=True)
+    graph_rows = summary.copy()
+    if not graph_rows.empty:
+        graph_rows["Condition"] = (
+            graph_rows["architecture"].astype(str)
+            + " | " + graph_rows["fraction"].astype(str)
+            + " | " + graph_rows["selection_metric"].astype(str).str.upper()
+        )
+        graph_columns = [
+            column for column in ("valid_mcc_mean", "test_mcc_mean", "valid_auc_mean", "test_auc_mean")
+            if column in graph_rows
+        ]
+        if graph_columns:
+            st.subheader("Aggregate graphs")
+            chart = graph_rows.set_index("Condition")[graph_columns].apply(pd.to_numeric, errors="coerce")
+            st.bar_chart(chart)
+    saved_heads = _saved_head_repeated_holdout_summary(
+        models_df if models_df is not None else pd.DataFrame(), expected_repeats
+    )
+    st.caption(
+        "Repeated patient-grouped holdout test metrics. Models are selected independently "
+        "inside each fold using validation only; fold arrays expose every held-out evaluation, "
+        "while repeat arrays summarize the fold-pooled training procedure. Mean and sample SD "
+        "are reported for both levels. Mean/SD values are shown for every completed repeat and update incrementally; rows remain marked partial until all repeats finish. "
+        f"Source: `{path}`"
+    )
+    if saved_heads.empty:
+        return
+    fresh_tab, saved_tab = st.tabs(["Original fresh-run heads", "Saved / recalculated heads"])
+    with fresh_tab:
+        st.caption("Metrics reconstructed from the prediction artifacts written by each fresh run.")
+        st.dataframe(_arrow_safe_dataframe(output), use_container_width=True, hide_index=True)
+    with saved_tab:
+        st.caption(
+            "Live task registry after classifier-head recalculation. Within every architecture × "
+            "Support × repeat × fold cell, the winner is selected using validation only; the "
+            "displayed arrays and mean/SD are test metrics from those selected heads."
+        )
+        st.dataframe(
+            _arrow_safe_dataframe(_repeated_holdout_display(saved_heads)),
+            use_container_width=True,
+            hide_index=True,
+        )
 
 
 def _render_top_models_table(models_df: pd.DataFrame, args) -> None:
@@ -2403,6 +3813,14 @@ def _render_calibration_vs_performance(models_df: pd.DataFrame, split: str = "va
     st.markdown("---")
     st.subheader("📈 Calibration vs Performance")
 
+    if not st.checkbox(
+        "Calculate calibration for displayed models",
+        value=False,
+        key=f"leaderboard_calibration_requested_{split}",
+        help="Reads saved prediction probabilities only when enabled.",
+    ):
+        st.caption("Calibration is calculated on request; saved MCC and AUC load immediately.")
+        return
     plot_df = models_df.copy()
     calibration_errors = []
     calibration_missing = 0
@@ -2935,6 +4353,53 @@ def _render_model_usage_summary(cursor) -> None:
 
 
 # -------------------------------------------------
+# Trial-level audit table
+# -------------------------------------------------
+
+def _render_all_repeated_trials(task: Optional[str]) -> None:
+    """Render one task-scoped row per historical Optuna trial."""
+    if not task:
+        return
+    data = _live_repeat_progress_for_task(task).copy()
+    if data.empty:
+        return
+    if "progress_file" in data.columns and "_progress_file" not in data.columns:
+        data["_progress_file"] = data["progress_file"].map(lambda value: Path(str(value)).name)
+    if not {"run_tag", "trial_index", "event"}.issubset(data.columns):
+        return
+    data["trial_index"] = pd.to_numeric(data["trial_index"], errors="coerce")
+    data = data.dropna(subset=["trial_index"]).copy()
+    rows = []
+    for (run_tag, trial), group in data.groupby(["run_tag", "trial_index"], sort=True):
+        aggregate = group[group["event"].astype(str).eq("trial_aggregate")]
+        last = aggregate.iloc[-1] if not aggregate.empty else group.iloc[-1]
+        repeat_events = group[group["event"].astype(str).eq("repeat_completed")]
+        score_text = last.get("completed_scores", "[]")
+        try:
+            scores = json.loads(score_text) if isinstance(score_text, str) else list(score_text or [])
+        except (TypeError, json.JSONDecodeError):
+            scores = []
+        scores = [float(value) for value in scores if pd.notna(value)]
+        rows.append({
+            "Phase": "CNN/MLP" if "CNN_MLP" in str(run_tag) else "Siamese" if "SIAMESE" in str(run_tag) else "Unknown",
+            "Support": (re.search(r"_P(0p\d+)", str(run_tag)).group(1)
+                        if re.search(r"_P(0p\d+)", str(run_tag)) else "—"),
+            "Trial": int(trial),
+            "Status": "Complete" if len(scores) == 5 and not aggregate.empty else str(last.get("status", "partial")),
+            "Repeat coverage": f"{len(set(pd.to_numeric(repeat_events.get('repeat_index'), errors='coerce').dropna().astype(int)))} / 5",
+            "MCC per repeat": scores,
+            "MCC mean": float(np.mean(scores)) if scores else np.nan,
+            "MCC sample SD": float(np.std(scores, ddof=1)) if len(scores) > 1 else np.nan,
+            "Run tag": run_tag,
+            "HParams": last.get("hparams", "{}"),
+        })
+    if rows:
+        st.subheader("All repeated-holdout Optuna trials")
+        st.caption("One row per historical trial and support fraction. Only 5/5 trials are eligible for winner selection.")
+        st.dataframe(_arrow_safe_dataframe(pd.DataFrame(rows)), use_container_width=True, hide_index=True)
+
+
+# -------------------------------------------------
 # Public render entrypoint
 # -------------------------------------------------
 
@@ -2957,10 +4422,36 @@ def render(
     cursor = ctx.cursor
     args = ctx.args
     active_task = st.session_state.get("production_task") or getattr(args, "task", None)
+    aggregate_evaluation = False
 
     st.header(title)
     if active_task:
         st.caption(f"Task: {active_task}")
+        refresh_col, cache_col = st.columns([1, 3])
+        with refresh_col:
+            refresh_tables = st.button(
+                "↻ Refresh tables",
+                key=_k(page_key, "refresh_model_tables"),
+                help="Reload registry, progress manifests, metrics, and saved heads from disk/database.",
+            )
+        with cache_col:
+            st.caption(
+                "Tables are cached so filters and tab changes stay fast. "
+                "Refresh bypasses the cache when new results must appear immediately."
+            )
+        if refresh_tables:
+            clear_leaderboard_data_caches()
+            st.session_state.pop("best_models_table", None)
+            st.session_state.pop("all_task_models_table", None)
+        _render_all_repeated_trials(active_task)
+        if str(active_task) in {"patient-v2-full-20260916", "four_classes_table1_20261017"}:
+            if st.checkbox("Afficher les seuils de confiance 0,80 / 0,90 (scores déjà calculés)",
+                           value=False, key="show_confidence_cutoffs_" + str(active_task)):
+                from otitenet.app.pages.confidence_cutoff_audit import render as render_cutoff_audit
+                render_cutoff_audit(str(active_task))
+        if str(active_task) == "four_classes_full_20261019":
+            from otitenet.app.pages.fourclass_patient_scores import render as render_fourclass_patient_scores
+            render_fourclass_patient_scores(active_task)
 
     # Clear filter selections when task changes (avoid stale filters with new task data)
     last_task_key = _k(page_key, "last_active_task")
@@ -2969,6 +4460,7 @@ def render(
         st.session_state[_k(page_key, "top_models_filter_columns")] = []
         st.session_state[_k(page_key, "top_models_filters_active")] = False
         st.session_state[_k(page_key, "top_models_filtered_selection_keys")] = None
+        st.session_state.pop("all_task_models_table", None)
         st.session_state[last_task_key] = active_task
 
 
@@ -2979,9 +4471,27 @@ def render(
             calibration_split = str(st.session_state.get(calibration_split_key, "valid"))
             if calibration_split not in calibration_split_options:
                 calibration_split = "valid"
-            models_df = load_best_models_table(cursor, task=active_task, calibration_split=calibration_split)
+            # Discover and enrich the active task once per rerun.  The previous
+            # implementation repeated the full DB/log-tree scan for the sidebar
+            # table and again for the cross-repeat comparison table.
+            all_task_models_df = load_best_models_table(
+                cursor,
+                task=active_task,
+                calibration_split=calibration_split,
+                include_sidebar_split=False,
+                include_sidebar_dataset=False,
+            )
+            aggregate_summary, _ = _repeated_holdout_summary_for_task(active_task)
+            aggregate_evaluation = not aggregate_summary.empty
+            st.session_state["all_task_models_table"] = all_task_models_df.copy()
+            models_df = _filter_models_df_by_sidebar_split(all_task_models_df)
             if models_df.empty:
-                if active_task:
+                if aggregate_evaluation and include_model_table:
+                    _render_fresh_score_comparison_table(
+                        all_task_models_df,
+                        task=active_task,
+                    )
+                elif active_task:
                     st.warning(f"No models found in leaderboard for task {active_task}.")
                 else:
                     st.warning("No models found in leaderboard.")
@@ -2991,39 +4501,60 @@ def render(
                 display_models_df = apply_active_top_models_selection(models_df).reset_index(drop=True)
                 display_models_df = _include_selected_model_row(display_models_df, models_df).reset_index(drop=True)
                 if display_models_df.empty:
-                    st.info("No models match the selected Top Models filters.")
-                    _render_top_models_filter_controls(models_df, page_key)
+                    if aggregate_evaluation and include_model_table:
+                        _render_fresh_score_comparison_table(
+                            all_task_models_df,
+                            task=active_task,
+                        )
+                    else:
+                        st.info("No models match the selected Top Models filters.")
+                        _render_top_models_filter_controls(models_df, page_key)
                 else:
                     _update_model_number_map(display_models_df)
 
-                    _render_top_models_filter_controls(models_df, page_key)
+                    if not aggregate_evaluation:
+                        _render_top_models_filter_controls(models_df, page_key)
 
-                    calibration_split = st.selectbox(
-                        "Calibration / ROC split",
-                        options=calibration_split_options,
-                        index=calibration_split_options.index(calibration_split),
-                        key=calibration_split_key,
-                    )
-                    if calibration_split_key != "leaderboard_calibration_split":
-                        st.session_state["leaderboard_calibration_split"] = calibration_split
+                        calibration_split = st.selectbox(
+                            "Calibration / ROC split",
+                            options=calibration_split_options,
+                            index=calibration_split_options.index(calibration_split),
+                            key=calibration_split_key,
+                        )
+                        if calibration_split_key != "leaderboard_calibration_split":
+                            st.session_state["leaderboard_calibration_split"] = calibration_split
 
-                    if include_model_selector:
+                    if include_model_selector and not aggregate_evaluation:
                         _render_model_selector(display_models_df, page_key, calibration_split=calibration_split)
 
                     if include_model_table:
-                        _render_fresh_score_comparison_table(models_df)
-                        st.divider()
-                        _render_top_models_table(models_df, args)
-                        _render_best_models_auc_curves(display_models_df, page_key, split=calibration_split)
-                        render_validation_threshold_heatmap(display_models_df, page_key)
+                        # Keep the active task, but retain candidates from every
+                        # ``Select --path dataset`` and split within that task. The
+                        # summary's own filters enforce inference/inference and fraction.
+                        _render_fresh_score_comparison_table(
+                            all_task_models_df,
+                            task=active_task,
+                        )
+                        if aggregate_evaluation:
+                            st.caption(
+                                "Aggregate scores use complete repeated-holdout means. ROC and "
+                                "calibration plots below are artifact-level diagnostics."
+                            )
+                            _render_best_models_auc_curves(all_task_models_df, page_key, split="valid")
+                            _render_calibration_vs_performance(all_task_models_df, split="valid")
+                        else:
+                            st.divider()
+                            _render_top_models_table(models_df, args)
+                            _render_best_models_auc_curves(display_models_df, page_key, split=calibration_split)
+                            render_validation_threshold_heatmap(display_models_df, page_key)
 
-                    if include_calibration:
+                    if include_calibration and not aggregate_evaluation:
                         _render_calibration_vs_performance(display_models_df, split=calibration_split)
 
         except Exception as e:
             st.error(f"Could not load best models leaderboard: {e}")
 
-    if include_embedding_tools:
+    if include_embedding_tools and not aggregate_evaluation:
         st.divider()
         st.subheader("🔧 KNN Optimization")
         st.caption("Optimize k/prototype heads on the validation split for the currently selected sidebar model.")

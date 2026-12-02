@@ -108,6 +108,13 @@ def _aggregate(rows: List[Dict[str, Any]], method: str) -> Dict[str, Any]:
             "Votes": "",
         }
 
+    if method in {"mean_probability", "highest_confidence"}:
+        from otitenet.app.services.repeat_ensemble import aggregate_probabilities
+        outputs = [{str(k)[6:]: v for k,v in row.items() if str(k).startswith("Score ")} for row in rows]
+        probabilities = aggregate_probabilities(outputs, method)
+        prediction = max(probabilities, key=probabilities.get)
+        return {"Ensemble Prediction": prediction, "Mean Confidence": probabilities[prediction],
+                "Aggregation": method, **{f"Probability {k}": v for k,v in probabilities.items()}}
     scores = defaultdict(float)
     counts = Counter()
 
@@ -153,6 +160,8 @@ def _run_ensemble(ctx, uploaded_files, selected_rows: pd.DataFrame, method: str,
     for _, model_row in selected_rows.iterrows():
         model_dict = model_row.drop(labels=["_selection_key"], errors="ignore").to_dict()
         model_args, head_config = _prepare_model_args(ctx.args, model_dict)
+        model_args.require_class_probabilities = method in {"mean_probability", "highest_confidence"}
+        model_args.allow_inference_reencode = True
         model_id = model_dict.get("Model ID")
 
         if force:
@@ -216,6 +225,10 @@ def _run_ensemble(ctx, uploaded_files, selected_rows: pd.DataFrame, method: str,
 
     for filename, g in raw_df.groupby("Filename"):
         valid = g[g["Prediction"].astype(str) != "ERROR"].to_dict("records")
+        if len(valid) != len(selected_rows):
+            summary_rows.append({"Filename": filename, "Ensemble Prediction": "ERROR",
+                                 "Error": "Incomplete ensemble; one or more members failed", "Models Used": len(valid)})
+            continue
         agg = _aggregate(valid, method)
         summary_rows.append({"Filename": filename, **agg, "Models Used": len(valid)})
 
@@ -254,7 +267,7 @@ def render(ctx: Any) -> None:
     with c2:
         method = st.selectbox(
             "Aggregation",
-            ["majority_vote", "confidence_weighted"],
+            ["mean_probability", "highest_confidence", "majority_vote", "confidence_weighted"],
             index=0,
             key="ensemble_method",
         )
@@ -266,7 +279,20 @@ def render(ctx: Any) -> None:
             key="ensemble_force_recompute",
         )
 
-    candidate_df = models_df.head(int(top_n)).copy()
+    repeat_mode = st.checkbox("Ensemble repeats of one configuration", value=True, key="ensemble_repeat_mode")
+    if repeat_mode:
+        selected_index = st.selectbox("Configuration", list(range(len(models_df))),
+                                     format_func=lambda i: _model_label(models_df.iloc[i].to_dict()), key="ensemble_repeat_config")
+        from otitenet.app.services.repeat_ensemble import ledger_repeat_rows
+        candidate_df = ledger_repeat_rows(models_df.iloc[selected_index].to_dict())
+        expected = set(range(1, 6))
+        found = set(candidate_df.get('_ensemble_repeat', []))
+        if found != expected:
+            st.warning(f"Complete R1–R5 checkpoint set required; missing {sorted(expected-found)}.")
+            return
+        st.caption("Uses each repeat's own checkpoint and preprocessing. Upload predictions are not held-out benchmark scores.")
+    else:
+        candidate_df = models_df.head(int(top_n)).copy()
 
     st.markdown("**Models included**")
     show_cols = [
@@ -308,8 +334,12 @@ def render(ctx: Any) -> None:
                 st.dataframe(st.session_state.get("ensemble_raw_df", pd.DataFrame()), use_container_width=True)
         return
 
-    with st.spinner("Running ensemble inference..."):
-        raw_df, summary_df = _run_ensemble(ctx, uploaded_files, candidate_df, method=method, force=force)
+    try:
+        with st.spinner("Running ensemble inference..."):
+            raw_df, summary_df = _run_ensemble(ctx, uploaded_files, candidate_df, method=method, force=force)
+    except ValueError as exc:
+        st.error(str(exc))
+        return
 
     st.session_state["ensemble_raw_df"] = raw_df
     st.session_state["ensemble_summary_df"] = summary_df

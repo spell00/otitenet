@@ -23,7 +23,7 @@ def _bool_text(value: bool) -> str:
     return "yes" if value else "no"
 
 
-@st.cache_data(ttl=300)
+@st.cache_data(show_spinner=False)
 def scan_dataset_registry(data_dir: str | Path = "data") -> pd.DataFrame:
     """Scan raw and processed datasets into a stable tabular registry."""
     data_root = Path(data_dir)
@@ -84,7 +84,7 @@ def scan_dataset_registry(data_dir: str | Path = "data") -> pd.DataFrame:
     return pd.DataFrame(rows).sort_values(["kind", "path"]).reset_index(drop=True)
 
 
-@st.cache_data(ttl=300)
+@st.cache_data(show_spinner=False)
 def load_dataset_registry(data_dir: str | Path = "data") -> pd.DataFrame:
     if DATASET_REGISTRY_PATH.exists():
         return pd.read_csv(DATASET_REGISTRY_PATH, dtype=str).fillna("")
@@ -238,21 +238,32 @@ def _attach_source_run_paths(df: pd.DataFrame, root: Path) -> pd.DataFrame:
     return df
 
 
-@st.cache_data(ttl=300)
-def load_best_models_registry(log_root: str | Path = "logs/best_models") -> pd.DataFrame:
+@st.cache_data(show_spinner=False)
+def load_best_models_registry(
+    log_root: str | Path = "logs/best_models",
+    include_scan: bool = False,
+) -> pd.DataFrame:
+    """Load the persisted model registry without walking the artifact tree by default.
+
+    ``logs/best_models`` can be very large. Normal app interactions should use
+    ``configs/best_models.csv`` and the database/progress manifests. Set
+    ``include_scan=True`` only for an explicit artifact-tree refresh.
+    """
+    stored = pd.DataFrame()
+    if BEST_MODELS_REGISTRY_PATH.exists():
+        try:
+            stored = pd.read_csv(BEST_MODELS_REGISTRY_PATH, dtype=str).fillna("")
+        except Exception:
+            stored = pd.DataFrame()
+
+    if not include_scan and not stored.empty:
+        return stored.reset_index(drop=True)
+
     scanned = scan_best_models_registry(log_root)
-    if not BEST_MODELS_REGISTRY_PATH.exists():
-        return scanned
-
-    try:
-        stored = pd.read_csv(BEST_MODELS_REGISTRY_PATH, dtype=str).fillna("")
-    except Exception:
-        return scanned
-
     if stored.empty:
-        return scanned
+        return scanned.reset_index(drop=True) if not scanned.empty else scanned
     if scanned.empty:
-        return stored
+        return stored.reset_index(drop=True)
 
     merged = pd.concat([stored, scanned], ignore_index=True, sort=False).fillna("")
     if "model_dir" in merged.columns:
@@ -265,6 +276,13 @@ def load_best_models_registry(log_root: str | Path = "logs/best_models") -> pd.D
     if sort_cols:
         merged = merged.sort_values(sort_cols)
     return merged.reset_index(drop=True)
+
+
+def clear_artifact_registry_caches() -> None:
+    """Invalidate UI registry caches after an explicit refresh/build."""
+    scan_dataset_registry.clear()
+    load_dataset_registry.clear()
+    load_best_models_registry.clear()
 
 
 def has_model_artifacts(path: str | Path) -> bool:

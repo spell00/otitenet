@@ -41,7 +41,10 @@ from otitenet.app.utils import (
     _make_model_selection_key,
     _ensure_model_number_map,
     format_classifier_config,
+    parse_classifier_config,
+    apply_embedding_view,
 )
+from otitenet.utils.encoding_utils import compute_prototypes_by_strategy, flatten_prototype_dict
 from otitenet.app.inference import (
     predict_label_from_prototypes as _predict_label_from_prototypes,
     predict_with_prototype_distance_ratio as _predict_with_prototype_distance_ratio,
@@ -137,7 +140,17 @@ def _decision_scores_to_proba(scores):
     return exp / np.maximum(denom, 1e-12)
 
 
+def _trained_cnn_probabilities(output, labels):
+    logits = output[0] if isinstance(output, (tuple, list)) else output
+    probabilities = torch.softmax(logits, dim=1)[0].detach().cpu().numpy()
+    if len(probabilities) != len(labels):
+        raise ValueError('CNN output classes do not match checkpoint labels')
+    return dict(zip(map(str, labels), map(float, probabilities)))
+
+
 def _head_config_from_args(_args):
+    if str(getattr(_args, 'siamese_inference', '')).startswith('matching'):
+        return str(_args.siamese_inference)
     config = (
         getattr(_args, "best_classifier_config", None)
         or getattr(_args, "classification_head_config", None)
@@ -161,7 +174,17 @@ def _head_config_from_args(_args):
 
 
 def _classifier_kind_from_config(config):
-    config = str(config or "").strip().lower()
+    if str(config).startswith('matching'):
+        return 'matching'
+    parsed = parse_classifier_config(config)
+    family = parsed.get("family")
+    if family == "prototype":
+        return "prototype"
+    if family == "baseline":
+        return str(parsed.get("name", "baseline"))
+    if family in {"knn", "kde"}:
+        return family
+    config = str(parsed.get("base_config", config) or "").strip().lower()
     if config.startswith("protot_"):
         return "prototype"
     if config.startswith("kde"):
@@ -175,7 +198,45 @@ def _classifier_kind_from_config(config):
     return "knn"
 
 
+class _PrototypeEmbeddingClassifier:
+    """Nearest-prototype classifier rebuilt from the exact cached train view."""
+
+    def __init__(self, vectors, labels):
+        self.vectors = np.asarray(vectors, dtype=np.float32)
+        self.prototype_labels = np.asarray(labels)
+        self.classes_ = np.unique(self.prototype_labels)
+
+    def _distances(self, X):
+        X = np.asarray(X, dtype=np.float32)
+        return np.linalg.norm(X[:, None, :] - self.vectors[None, :, :], axis=2)
+
+    def predict_proba(self, X):
+        distances = self._distances(X)
+        class_distances = np.stack([
+            distances[:, self.prototype_labels == label].min(axis=1)
+            for label in self.classes_
+        ], axis=1)
+        logits = -class_distances
+        logits -= logits.max(axis=1, keepdims=True)
+        probs = np.exp(logits)
+        return probs / np.maximum(probs.sum(axis=1, keepdims=True), 1e-12)
+
+    def predict(self, X):
+        return self.classes_[np.argmax(self.predict_proba(X), axis=1)]
+
+
 def _fit_embedding_classifier_for_kind(classifier_kind, train_encs, train_cats, _args, head_config=None):
+    head_meta = parse_classifier_config(head_config)
+    if classifier_kind == "prototype":
+        strategy = str(head_meta.get("strategy", "mean"))
+        components = int(head_meta.get("components", 1))
+        proto_dict = compute_prototypes_by_strategy(
+            train_encs, train_cats, strategy, components, random_state=1
+        )
+        vectors, labels = flatten_prototype_dict(proto_dict)
+        if len(vectors) == 0:
+            raise RuntimeError(f"No prototypes produced for {strategy}/{components}")
+        return _PrototypeEmbeddingClassifier(vectors, labels)
     if classifier_kind in {"linear_svc", "linearsvc"}:
         print(f"Using LinearSVC classifier on embeddings (train_n={train_encs.shape[0]})")
         return fit_linearsvc_classifier(train_encs, train_cats)
@@ -207,7 +268,7 @@ def _fit_embedding_classifier_for_kind(classifier_kind, train_encs, train_cats, 
         print(f"Using Quadratic Discriminant Analysis classifier on embeddings (train_n={train_encs.shape[0]})")
         clf = QuadraticDiscriminantAnalysis()
     else:
-        nn_count = _positive_int(head_config, default=0) or _positive_int(getattr(_args, "n_neighbors", 1), default=1)
+        nn_count = int(head_meta.get("k") or _positive_int(getattr(_args, "n_neighbors", 1), default=1))
         print(f"Using KNN classifier on embeddings (k={nn_count}, train_n={train_encs.shape[0]})")
         return fit_knn_classifier(train_encs, train_cats, n_neighbors=nn_count, metric="minkowski")
     clf.fit(train_encs, train_cats)
@@ -272,16 +333,18 @@ def get_or_build_embedding_classifier(_args, data, unique_labels, unique_batches
 
     head_config = _head_config_from_args(_args)
     classifier_kind = _classifier_kind_from_config(head_config)
-    use_prototypes = (
-        classifier_kind == "prototype"
-        and _args.prototypes_to_use in ['combined', 'class']
-    )
-    if use_prototypes:
-        if not _PROTOTYPE_SKIP_MESSAGE_PRINTED:
-            print("Skipping embedding classifier: using prototype-based classification instead")
-            _PROTOTYPE_SKIP_MESSAGE_PRINTED = True
-        return None, unique_labels
-
+    if classifier_kind == 'matching':
+        from pathlib import Path
+        from otitenet.ml.matching_networks import MatchingAttentionClassifier
+        candidates = [Path(str(getattr(_args,k,''))) / 'matching_support.npz'
+                      for k in ('log_path','source_run_log_path','best_model_dir') if getattr(_args,k,None)]
+        for path in candidates:
+            if path.is_file():
+                bank = np.load(path, allow_pickle=False)
+                clf = MatchingAttentionClassifier(bank['embeddings'],bank['labels'],
+                    classes=bank['classes'], temperature=float(bank['temperature']),metric=str(bank['metric']))
+                return clf, unique_labels
+        raise RuntimeError('Matching model has no saved support bank; refusing another classifier')
     cache = st.session_state.setdefault('embedding_classifier_cache', {})
     key = _embedding_classifier_cache_key(_args, head_config=head_config)
     if key in cache:
@@ -474,6 +537,9 @@ def get_or_build_embedding_classifier(_args, data, unique_labels, unique_batches
         train_encs = np.concatenate(lists['train']['encoded_values'])
         train_cats = np.concatenate(lists['train']['cats'])
     
+    head_meta = parse_classifier_config(head_config)
+    embedding_view = head_meta.get("embedding_view", "raw")
+    train_encs = apply_embedding_view(train_encs, embedding_view)
     classifier = _fit_embedding_classifier_for_kind(classifier_kind, train_encs, train_cats, _args, head_config=head_config)
 
     cache[key] = {'classifier': classifier, 'unique_labels': unique_labels, 'classifier_kind': classifier_kind}
@@ -586,7 +652,7 @@ def _run_analysis_on_file_impl(
     complete_log_path = f"logs/best_models/{_args.task}/{_args.model_name}/{params}/queries"
     
     # Check if already analyzed
-    exists = None if force_reanalyze else check_ds_exists(cursor, filename, _args)
+    exists = None if (force_reanalyze or getattr(_args, "require_class_probabilities", False)) else check_ds_exists(cursor, filename, _args)
     
     if exists is not None and not force_reanalyze:
         # Load previous results (indices match SELECT pred_label, confidence, log_path)
@@ -651,7 +717,8 @@ def _run_analysis_on_file_impl(
 
         if not hasattr(_args, "epoch"):
             _args.epoch = 0
-        if not fast_infer:
+        trained_cnn = _head_config_from_args(_args) == "trained_cnn"
+        if not fast_infer and not trained_cnn:
             # Build or reuse cached embedding classifier once per model selection.
             embedding_classifier, unique_labels_knn = get_or_build_embedding_classifier(_args, data, unique_labels, unique_batches, prototypes)
             nets = {'cnn': shap_model, 'embedding_classifier': embedding_classifier}
@@ -660,7 +727,7 @@ def _run_analysis_on_file_impl(
             unique_labels_knn = unique_labels
             nets = {'cnn': shap_model, 'embedding_classifier': None}
         
-        base_resize_size = infer_base_resize_size(getattr(_args, "path", None))
+        base_resize_size = int(getattr(_args, "base_resize_size", infer_base_resize_size(getattr(_args, "path", None))))
         original, image = get_image(
             f'data/queries/{filename}',
             size=image_size,
@@ -722,7 +789,11 @@ def _run_analysis_on_file_impl(
         pred_probas = {}
         with torch.no_grad():
             emb_tensor = nets['cnn'](image.to(device_str))
-            if fast_infer:
+            if trained_cnn:
+                pred_probas = _trained_cnn_probabilities(emb_tensor, unique_labels)
+                pred_label = max(pred_probas, key=pred_probas.get)
+                pred_confidence = pred_probas[pred_label]
+            elif fast_infer:
                 class_protos = prototypes.get('class', {}).get('train', {}) if isinstance(prototypes, dict) else {}
                 pred_lbl_fast, pred_probas_fast = _predict_with_prototype_distance_ratio_proba(
                     emb_tensor, class_protos, dist_fct_name=str(_args.dist_fct).lower()
@@ -742,7 +813,11 @@ def _run_analysis_on_file_impl(
                           getattr(_args, 'prototype_kind', 'distance').lower() == 'kde')
                 classifier_kind = _classifier_kind_from_config(_head_config_from_args(_args))
                 
-                embedding = emb_tensor.detach().cpu().numpy()
+                head_meta = parse_classifier_config(_head_config_from_args(_args))
+                embedding_view = head_meta.get("embedding_view", "raw")
+                embedding = apply_embedding_view(
+                    emb_tensor.detach().cpu().numpy(), embedding_view
+                )
                 
                 if classifier_kind == "kde" and use_kde:
                     # Use KDE classifier
@@ -771,7 +846,7 @@ def _run_analysis_on_file_impl(
                             pred_confidence = 0.0
                         pred_probas = {str(pred_label): float(pred_confidence)}
                 
-                elif classifier_kind == "prototype" and use_prototypes:
+                elif classifier_kind == "prototype" and use_prototypes and nets['embedding_classifier'] is None:
                     # Use prototype distance classification
                     class_protos = prototypes.get('class', {}).get('train', {})
                     pred_lbl, pred_probas = _predict_with_prototype_distance_ratio_proba(

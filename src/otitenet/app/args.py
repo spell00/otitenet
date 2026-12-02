@@ -19,6 +19,7 @@ from otitenet.app.utils import (
     _make_model_selection_key,
     _unique_preserve_order,
     assign_stable_model_ids,
+    attach_support_columns,
     attach_task_column,
     canonical_dataset_path,
     dedupe_model_rows,
@@ -60,7 +61,7 @@ def _preserve_active_page_for_sidebar_rerun() -> None:
         st.session_state["_restore_active_page_id"] = active_page
 
 
-@st.cache_data(ttl=300)
+@st.cache_data(ttl=3600)
 def _available_dataset_paths(data_dir: str) -> list[str]:
     """Return dataset folders under data_dir, including nested folders with infos.csv."""
     registry_paths = available_dataset_paths_from_registry(data_dir)
@@ -74,6 +75,25 @@ def _available_dataset_paths(data_dir: str) -> list[str]:
         if rel != ".":
             out.append(rel)
     return sorted(dict.fromkeys(out))
+
+
+@st.cache_data(show_spinner=False)
+def _cached_listdir(path: str) -> list[str]:
+    """Cache artifact-directory listings across Streamlit reruns."""
+    try:
+        return sorted(os.listdir(path)) if os.path.isdir(path) else []
+    except OSError:
+        return []
+
+
+@st.cache_data(show_spinner=False)
+def _cached_subdirs(path: str, prefix: str = "") -> list[str]:
+    names = _cached_listdir(path)
+    return [
+        name for name in names
+        if (not prefix or name.startswith(prefix))
+        and os.path.isdir(os.path.join(path, name))
+    ]
 
 
 def _infer_new_size_from_dataset_path(dataset_path: str, default: int = 224) -> int:
@@ -175,6 +195,25 @@ def _best_model_registry_tasks() -> list[str]:
         return []
     values = [str(v).strip() for v in df["task"].tolist()]
     return sorted(dict.fromkeys([v for v in values if v]))
+
+
+def _available_tasks() -> list[str]:
+    """Return registered and active tasks visible to the application.
+
+    Active experiments create their progress directory before they have a
+    completed model in the best-model registry, so task discovery must merge
+    both sources rather than treating the registry as an exclusive source.
+    """
+    values = list(_best_model_registry_tasks())
+    for root in ("logs/best_models", "logs/progresses"):
+        if not os.path.isdir(root):
+            continue
+        values.extend(
+            name
+            for name in os.listdir(root)
+            if name and not name.startswith(".") and os.path.isdir(os.path.join(root, name))
+        )
+    return sorted(dict.fromkeys(values))
 
 
 def _dataset_path_for_split_combo(combo_key: str, available_paths: list[str]) -> str:
@@ -543,7 +582,7 @@ def _render_classification_head_selector(model_row: dict, model_selection_key: s
     st.session_state["optimized_k_value"] = selected_cfg
     st.session_state["learned_classifier_label"] = format_classifier_config(selected_cfg)
     # Always show the best Valid MCC for the selected model in the sidebar
-    st.markdown(f"**Best Valid MCC for this model:** {best_head.get('valid_mcc', best_head.get('mcc', float('nan'))):.4f}")
+    st.markdown(f"**Recommended validation MCC (all repeats when available):** {best_head.get('valid_mcc', best_head.get('mcc', float('nan'))):.4f}")
     return selected_cfg
 
 
@@ -566,19 +605,106 @@ def _refresh_model_ranks_maybe(force: bool = False) -> bool:
     return True
 
 
+
+@st.cache_data(show_spinner=False)
+def _query_sidebar_registry_rows_cached(_cursor):
+    """Read the model registry once; ordinary widget reruns reuse the result."""
+    try:
+        try:
+            _cursor.execute(
+                """
+                SELECT id, model_name, nsize, fgsm, prototypes, npos, nneg, dloss, dist_fct, classif_loss,
+                       n_calibration, accuracy, mcc, normalize, n_neighbors, log_path, model_rank,
+                       prototype_strategy, prototype_components,
+                       train_datasets, valid_dataset, test_dataset, split_config_key,
+                       artifact_id, best_model_dir, source_run_log_path
+                FROM best_models_registry
+                ORDER BY (model_rank IS NULL) ASC, model_rank ASC, mcc DESC
+                """
+            )
+            rows = _cursor.fetchall() or []
+        except Exception:
+            _cursor.execute(
+                """
+                SELECT id, model_name, nsize, fgsm, prototypes, npos, nneg, dloss, dist_fct, classif_loss,
+                       n_calibration, accuracy, mcc, normalize, n_neighbors, log_path, model_rank,
+                       prototype_strategy, prototype_components,
+                       train_datasets, valid_dataset, test_dataset, split_config_key
+                FROM best_models_registry
+                ORDER BY (model_rank IS NULL) ASC, model_rank ASC, mcc DESC
+                """
+            )
+            rows = [tuple(list(row) + [None, None, None]) for row in (_cursor.fetchall() or [])]
+        return rows, True
+    except Exception:
+        try:
+            try:
+                _cursor.execute(
+                    """
+                    SELECT id, model_name, nsize, fgsm, prototypes, npos, nneg, dloss, dist_fct, classif_loss,
+                           n_calibration, accuracy, mcc, normalize, n_neighbors, log_path,
+                           prototype_strategy, prototype_components,
+                           train_datasets, valid_dataset, test_dataset, split_config_key,
+                           artifact_id, best_model_dir, source_run_log_path
+                    FROM best_models_registry
+                    ORDER BY mcc DESC
+                    """
+                )
+                rows = _cursor.fetchall() or []
+            except Exception:
+                _cursor.execute(
+                    """
+                    SELECT id, model_name, nsize, fgsm, prototypes, npos, nneg, dloss, dist_fct, classif_loss,
+                           n_calibration, accuracy, mcc, normalize, n_neighbors, log_path,
+                           prototype_strategy, prototype_components,
+                           train_datasets, valid_dataset, test_dataset, split_config_key
+                    FROM best_models_registry
+                    ORDER BY mcc DESC
+                    """
+                )
+                rows = [tuple(list(row) + [None, None, None]) for row in (_cursor.fetchall() or [])]
+            return rows, False
+        except Exception:
+            _cursor.execute(
+                """
+                SELECT id, model_name, nsize, fgsm, prototypes, npos, nneg, dloss, dist_fct, classif_loss,
+                       n_calibration, accuracy, mcc, normalize, n_neighbors, log_path,
+                       prototype_strategy, prototype_components
+                FROM best_models_registry
+                ORDER BY mcc DESC
+                """
+            )
+            rows = [tuple(list(row) + [None, None, None, None, None, None, None]) for row in (_cursor.fetchall() or [])]
+            return rows, False
+
+
+def clear_sidebar_data_caches() -> None:
+    _query_sidebar_registry_rows_cached.clear()
+    _available_dataset_paths.clear()
+    _cached_listdir.clear()
+    _cached_subdirs.clear()
+    st.session_state.pop('sidebar_task_inventory_cache', None)
+    st.session_state.pop('sidebar_parameter_rank_source', None)
+
+
 def _optimization_cache_signature(tmp_args) -> tuple:
     signature = []
     for path in _optimization_cache_file_paths(tmp_args):
+        if not path:
+            continue
         try:
             stat = os.stat(path)
             signature.append((path, stat.st_mtime_ns, stat.st_size))
-        except OSError:
+        except (OSError, TypeError, ValueError):
             signature.append((path, None, None))
     return tuple(signature)
 
 
 def _enumerate_classification_heads_cached(tmp_args, model_selection_key: str) -> list[dict]:
     """Cache sidebar head choices across Streamlit reruns."""
+    from otitenet.app.services.repeat_recommendations import repeat_members
+    if not repeat_members(tmp_args).empty:
+        return enumerate_classification_heads(tmp_args)
     cache = st.session_state.setdefault("sidebar_classification_heads_cache", {})
     signature = _optimization_cache_signature(tmp_args)
     metric = str(st.session_state.get("model_order_metric", ""))
@@ -603,6 +729,36 @@ def _prefetch_classification_heads(model_selection_key: str, model_row: dict, me
 
 def _split_combo_key_from_values(train_datasets, valid_dataset, test_dataset) -> str:
     return split_config_key(train_datasets, valid_dataset, test_dataset)
+
+
+def _normalize_sidebar_option(value, prefix: str = "") -> str:
+    text = str(value if value is not None else "").strip().lower()
+    if prefix and text.startswith(prefix.lower()):
+        text = text[len(prefix):]
+    return text
+
+
+def _order_sidebar_options_by_best_valid(
+    options,
+    models_df: pd.DataFrame,
+    column: str,
+    *,
+    prefix: str = "",
+):
+    """Rank dropdown values by their best validation MCC across all support fractions."""
+    options = list(options or [])
+    if len(options) < 2 or models_df is None or models_df.empty or column not in models_df.columns:
+        return options
+    valid = pd.to_numeric(models_df.get("Valid MCC"), errors="coerce")
+    if valid.isna().all():
+        valid = pd.to_numeric(models_df.get("MCC"), errors="coerce")
+    values = models_df[column].map(lambda v: _normalize_sidebar_option(v, prefix))
+    best = {}
+    for option in options:
+        norm = _normalize_sidebar_option(option, prefix)
+        scores = valid[values.eq(norm)].dropna()
+        best[str(option)] = float(scores.max()) if not scores.empty else float("-inf")
+    return sorted(options, key=lambda value: (-best.get(str(value), float("-inf")), str(value)))
 
 
 def _resolve_production_head_config(row: dict, selected_head_config=None):
@@ -868,11 +1024,10 @@ def build_args_from_sidebar(cursor, conn, is_admin, data_dir='./data'):
         # ---- Predefine model_dir, model_name, dataset_segment for use in Quick Model Selection ---- #
 
         # Only create the task selectbox ONCE at the top of the sidebar
-        task_root = 'logs/best_models'
-        registry_tasks = _best_model_registry_tasks()
-        task_list = registry_tasks or (sorted(os.listdir(task_root)) if os.path.isdir(task_root) else [])
+        task_root = "logs/best_models"
+        task_list = _available_tasks()
         if not task_list:
-            st.error("No tasks found in the best-model registry or logs/best_models.")
+            st.error("No tasks found in the best-model registry or active task directories.")
             st.stop()
         task_default = _first_value(selected_params.get("Task"), active_task)
         sync_value('task_selectbox', task_default)
@@ -897,6 +1052,9 @@ def build_args_from_sidebar(cursor, conn, is_admin, data_dir='./data'):
                 "k_opt_current_selection",
                 "model_number_map",
                 "best_models_table",
+                "all_task_models_table",
+                "sidebar_dataset_last_key",
+                "sidebar_split_combo_key",
             ]:
                 st.session_state.pop(key, None)
             _preserve_active_page_for_sidebar_rerun()
@@ -916,145 +1074,68 @@ def build_args_from_sidebar(cursor, conn, is_admin, data_dir='./data'):
                 )
         except Exception:
             registry_models = []
-        model_name_list = registry_models or ([name for name in sorted(os.listdir(model_dir)) if not name.endswith('.csv')] if os.path.isdir(model_dir) else [])
+        mirrored_models = (
+            [name for name in _cached_listdir(model_dir) if not name.endswith('.csv')]
+        )
+        st.checkbox(
+            "Enrich all model metrics (slow)",
+            value=False,
+            key="leaderboard_enrich_all_metrics",
+            help="Off: show saved scores. On: recover every classifier-head cache and supplementary metric.",
+        )
+        progress_preview = _progress_manifest_model_rows(task)
+        progress_models = (
+            progress_preview.get("Model Name", pd.Series(dtype=object))
+            .dropna().astype(str).str.strip().replace("", pd.NA).dropna().tolist()
+            if not progress_preview.empty else []
+        )
+        model_name_list = sorted(dict.fromkeys(registry_models + mirrored_models + progress_models))
         if not model_name_list:
             st.error(f"No models found for task {task}.")
             st.stop()
         model_name_default = selected_params.get("Model Name")
-        # remove files ending in .json or any extension really
+        # Model and dataset are row-level provenance, not task-level filters.
+        # Keep internal fallbacks so the rest of the legacy argument builder can
+        # initialize before a row is selected, but do not ask the user to choose
+        # them independently and risk an impossible model/path combination.
         model_name_list = [name for name in model_name_list if not any(name.endswith(ext) for ext in ['.json', '.csv', '.txt'])]
-        sync_value('model_name_selectbox', model_name_default)
-        _safe_selectbox_sync('model_name_selectbox', model_name_list, model_name_default)
-        model_name = st.selectbox("Model Name", model_name_list, key="model_name_selectbox")
+        model_name = (
+            str(model_name_default)
+            if model_name_default in model_name_list
+            else model_name_list[0]
+        )
 
-        # Determine available dataset folders for this model
+        # Determine all dataset folders represented by the task.
         model_dataset_base = os.path.join(model_dir, model_name)
         physical_datasets = [d for d in _available_dataset_paths(data_dir) if d != 'otite_ds_-1']
-        available_datasets = _best_model_registry_paths(task, model_name)
+        available_datasets = _best_model_registry_paths(task, "")
         available_datasets = [_canonical_dataset_path(d) for d in available_datasets]
-        split_combo_options_for_path = _split_combos_for_task_model(cursor, task, model_name)
-        combo_datasets = [
-            _dataset_path_for_split_combo(combo_key, physical_datasets)
-            for combo_key in split_combo_options_for_path
-        ]
-        combo_datasets = [d for d in combo_datasets if d]
-        available_datasets = _unique_preserve_order(available_datasets + combo_datasets)
         if not available_datasets:
-            available_datasets = [d for d in os.listdir(model_dataset_base)
-                                 if os.path.isdir(os.path.join(model_dataset_base, d)) and d.startswith('otite_ds_')]
+            available_datasets = _cached_subdirs(model_dataset_base, 'otite_ds_')
         if not available_datasets:
             available_datasets = physical_datasets
-        # Default dataset from metadata or fallback
-        default_ds = selected_params.get('Dataset')
-        if default_ds not in available_datasets:
-            default_ds = available_datasets[0] if available_datasets else None
-        selected_path = choose_dataset("Select --path dataset", available_datasets,
-                                      default=default_ds, key="dataset_selectbox")
+        default_ds = _canonical_dataset_path(selected_params.get('Dataset'))
+        selected_path = default_ds if default_ds in available_datasets else (
+            available_datasets[0] if available_datasets else None
+        )
         dataset_segment = selected_path if selected_path else 'otite_ds_64'
-        previous_dataset_segment = st.session_state.get("sidebar_dataset_last_key")
-        if previous_dataset_segment is not None and previous_dataset_segment != dataset_segment:
-            selected_params = {}
-            should_sync = False
-            for key in [
-                "selected_model_params",
-                "selected_params_version",
-                "selected_params_last_sync",
-                "selected_model_log_path",
-                "selected_model_selection_key",
-                "selected_model_version",
-                "sidebar_best_model_key",
-                "sidebar_best_model_last_sync",
-                "sidebar_classification_head_config",
-                "sidebar_classification_head_model_key",
-                "sidebar_classification_head_n_aug",
-                "optimized_k_value",
-                "k_opt_current_selection",
-                "sidebar_split_combo_key",
-                "sidebar_split_combo_last_key",
-                "sidebar_split_combo_options",
-                "sidebar_split_combo_labels",
-                "top_models_filtered_selection_keys",
-            ]:
-                st.session_state.pop(key, None)
-            st.session_state["top_models_filters_active"] = False
-        st.session_state["sidebar_dataset_last_key"] = dataset_segment
+        st.session_state["sidebar_dataset_last_key"] = None
+        st.session_state["sidebar_split_combo_key"] = None
+        st.caption(
+            "Task-wide view: all model names, repeats, and Support levels are shown together. "
+            "Selecting a model row sets its saved dataset path automatically."
+        )
 
         # ---- Model Selection from Leaderboard ---- #
-        st.subheader("📋 Quick Model Selection")
+        st.subheader("📋 Task Models & Support")
         try:
-            model_rows = []
-            use_db_rank = False
-            # Try to use model_rank if available
-            try:
-                _refresh_model_ranks_maybe()
-                try:
-                    cursor.execute(
-                        """
-                        SELECT id, model_name, nsize, fgsm, prototypes, npos, nneg, dloss, dist_fct, classif_loss,
-                               n_calibration, accuracy, mcc, normalize, n_neighbors, log_path, model_rank,
-                               prototype_strategy, prototype_components,
-                               train_datasets, valid_dataset, test_dataset, split_config_key,
-                               artifact_id, best_model_dir, source_run_log_path
-                        FROM best_models_registry
-                        ORDER BY (model_rank IS NULL) ASC, model_rank ASC, mcc DESC
-                        """
-                    )
-                    model_rows = cursor.fetchall()
-                except Exception:
-                    cursor.execute(
-                        """
-                        SELECT id, model_name, nsize, fgsm, prototypes, npos, nneg, dloss, dist_fct, classif_loss,
-                               n_calibration, accuracy, mcc, normalize, n_neighbors, log_path, model_rank,
-                               prototype_strategy, prototype_components,
-                               train_datasets, valid_dataset, test_dataset, split_config_key
-                        FROM best_models_registry
-                        ORDER BY (model_rank IS NULL) ASC, model_rank ASC, mcc DESC
-                        """
-                    )
-                    model_rows = [tuple(list(row) + [None, None, None]) for row in (cursor.fetchall() or [])]
-                use_db_rank = True
-            except Exception:
-                # Fallback if model_rank column doesn't exist yet
-                try:
-                    try:
-                        cursor.execute(
-                            """
-                            SELECT id, model_name, nsize, fgsm, prototypes, npos, nneg, dloss, dist_fct, classif_loss,
-                                   n_calibration, accuracy, mcc, normalize, n_neighbors, log_path,
-                                   prototype_strategy, prototype_components,
-                                   train_datasets, valid_dataset, test_dataset, split_config_key,
-                                   artifact_id, best_model_dir, source_run_log_path
-                            FROM best_models_registry
-                            ORDER BY mcc DESC
-                            """
-                        )
-                        model_rows = cursor.fetchall()
-                    except Exception:
-                        cursor.execute(
-                            """
-                            SELECT id, model_name, nsize, fgsm, prototypes, npos, nneg, dloss, dist_fct, classif_loss,
-                                   n_calibration, accuracy, mcc, normalize, n_neighbors, log_path,
-                                   prototype_strategy, prototype_components,
-                                   train_datasets, valid_dataset, test_dataset, split_config_key
-                            FROM best_models_registry
-                            ORDER BY mcc DESC
-                            """
-                        )
-                        model_rows = [tuple(list(row) + [None, None, None]) for row in (cursor.fetchall() or [])]
-                except Exception:
-                    cursor.execute(
-                        """
-                        SELECT id, model_name, nsize, fgsm, prototypes, npos, nneg, dloss, dist_fct, classif_loss,
-                               n_calibration, accuracy, mcc, normalize, n_neighbors, log_path,
-                               prototype_strategy, prototype_components
-                        FROM best_models_registry
-                        ORDER BY mcc DESC
-                        """
-                    )
-                    model_rows = [tuple(list(row) + [None, None, None, None, None, None, None]) for row in (cursor.fetchall() or [])]
-                use_db_rank = False
+            model_rows, use_db_rank = _query_sidebar_registry_rows_cached(cursor)
 
-            _manifest_model_df = _progress_manifest_model_rows(task, model_name)
+            # Quick Model Selection is scoped by task + dataset below. Do not
+            # discard completed trials from other Optuna-selected backbones;
+            # the DB query above is likewise not restricted by this legacy
+            # model-folder selector.
+            _manifest_model_df = _progress_manifest_model_rows(task)
             _df = pd.DataFrame()
             if model_rows or not _manifest_model_df.empty:
                 # Align columns with the database query.
@@ -1127,13 +1208,15 @@ def build_args_from_sidebar(cursor, conn, is_admin, data_dir='./data'):
                 # Load directly from leaderboard, skip local processing
                 try:
                     from otitenet.app.pages.leaderboard import load_best_models_table
-                    _df = load_best_models_table(cursor, task=task, include_sidebar_split=False)
+                    _df = load_best_models_table(
+                        cursor,
+                        task=task,
+                        include_sidebar_split=False,
+                        include_sidebar_dataset=False,
+                    )
                     _df_from_leaderboard = True
-                    _df = _filter_models_df_by_dataset(_df, dataset_segment)
                     if _df.empty:
-                        st.info(
-                            "No models found for the selected dataset path in the log tree."
-                        )
+                        st.info("No models found for this task in the log tree.")
                 except Exception as e:
                     st.warning(f"Could not load from leaderboard ({e}), falling back to database+manifest")
                     _df = _append_manifest_model_rows(_df, _manifest_model_df)
@@ -1175,12 +1258,8 @@ def build_args_from_sidebar(cursor, conn, is_admin, data_dir='./data'):
                 _df = attach_task_column(_df)
                 _df = _prefer_source_artifact_paths(_df)
                 _df = filter_models_df_by_task(_df, task)
-                _df = _filter_models_df_by_dataset(_df, dataset_segment)
                 if _df.empty:
-                    st.info(
-                        "No best models found for the selected dataset path. "
-                        "Choose a dataset path that matches the trained best-model artifacts."
-                    )
+                    st.info("No best models found for this task.")
                 _task_filtered_df = _df.copy()
                 _manifest_filtered_df = _df[_df.apply(is_done_manifest_model_row, axis=1)].copy()
                 if not _manifest_filtered_df.empty and len(_manifest_filtered_df) < len(_task_filtered_df):
@@ -1191,64 +1270,24 @@ def build_args_from_sidebar(cursor, conn, is_admin, data_dir='./data'):
                 _df = _task_filtered_df
                 _df_from_leaderboard = False
                 
+            # The task is the browsing boundary. Split/path metadata remains on
+            # every row for provenance and is applied only after a model row is
+            # chosen; it is not a prerequisite filter.
             if not _df.empty:
                 _df["_split_combo_key"] = _df.apply(_split_combo_key_from_row, axis=1)
                 split_options = _unique_preserve_order(
                     [str(v) for v in _df["_split_combo_key"].tolist() if str(v).strip()]
                 )
-                split_labels = {key: _split_combo_label(key) for key in split_options}
                 st.session_state["sidebar_split_combo_options"] = split_options
-                st.session_state["sidebar_split_combo_labels"] = split_labels
-                selected_split_key = None
-                if split_options:
-                    pending_split_key = st.session_state.pop("pending_sidebar_split_combo_key", None)
-                    if pending_split_key in split_options:
-                        st.session_state["sidebar_split_combo_key"] = pending_split_key
-                    current_split_key = st.session_state.get("sidebar_split_combo_key")
-                    default_split_key = current_split_key if current_split_key in split_options else split_options[0]
-                    if st.session_state.get("sidebar_split_combo_key") not in split_options:
-                        st.session_state["sidebar_split_combo_key"] = default_split_key
-
-                    selected_split_key = st.selectbox(
-                        "Datasets",
-                        options=split_options,
-                        format_func=lambda key: split_labels.get(key, key),
-                        key="sidebar_split_combo_key",
-                        help="Available train/valid/test combinations from the registry.",
-                    )
-
-                    previous_split_key = st.session_state.get("sidebar_split_combo_last_key")
-                    if previous_split_key is not None and previous_split_key != selected_split_key:
-                        selected_params = {}
-                        should_sync = False
-                        for key in [
-                            "selected_model_params",
-                            "selected_params_version",
-                            "selected_params_last_sync",
-                            "selected_model_log_path",
-                            "selected_model_selection_key",
-                            "selected_model_version",
-                            "sidebar_best_model_key",
-                            "sidebar_best_model_last_sync",
-                            "sidebar_classification_head_config",
-                            "sidebar_classification_head_model_key",
-                            "sidebar_classification_head_n_aug",
-                        ]:
-                            st.session_state.pop(key, None)
-                    st.session_state["sidebar_split_combo_last_key"] = selected_split_key
-
-                    _df = _df[_df["_split_combo_key"] == selected_split_key].drop(columns=["_split_combo_key"])
-                    if _df.empty:
-                        st.info("No models found for the selected train/valid/test dataset combination.")
-                else:
-                    st.warning(
-                        "No train/valid/test metadata found for these registry rows yet. "
-                        "Rebuild the registries after training or backfill split metadata in best_models_registry."
-                    )
-
-                # Skip duplicate leaderboard loading since we already loaded above based on use_log_tree
+                st.session_state["sidebar_split_combo_labels"] = {
+                    key: _split_combo_label(key) for key in split_options
+                }
+                st.session_state["sidebar_split_combo_key"] = None
+                st.session_state["sidebar_split_combo_last_key"] = None
+                _df = _df.drop(columns=["_split_combo_key"])
 
             _group_cols = [
+                "Artifact ID",
                 "Model Name", "NSize", "FGSM", "Prototypes", "NPos", "NNeg",
                 "DLoss", "Dist_Fct", "Classif_Loss", "N_Calibration", "Normalize", "N_Neighbors",
                 "train_datasets", "valid_dataset", "test_dataset",
@@ -1257,13 +1296,18 @@ def build_args_from_sidebar(cursor, conn, is_admin, data_dir='./data'):
             _df = _df.dropna(subset=["Log Path"])
             _df = _df[_df["Log Path"].astype(str) != ""]
             _df = _df.reset_index(drop=True)
+            _df = attach_support_columns(_df)
             
             if not _df_from_leaderboard:
                 # Attach split metrics so ranking can use the configured validation metric.
-                _df["Valid MCC"] = pd.NA
-                _df["Valid Accuracy"] = pd.NA
-                _df["Valid AUC"] = pd.NA
+                for metric_column in ("Valid MCC", "Valid Accuracy", "Valid AUC"):
+                    if metric_column not in _df.columns:
+                        _df[metric_column] = pd.NA
                 for idx, row in _df.iterrows():
+                    if pd.notna(pd.to_numeric(
+                        pd.Series([row.get("Valid MCC")]), errors="coerce"
+                    ).iloc[0]):
+                        continue
                     split_metrics = get_split_mcc_metrics(row.get("Log Path"))
                     if split_metrics:
                         _df.at[idx, "Valid MCC"] = split_metrics.get('valid_mcc', pd.NA)
@@ -1272,6 +1316,9 @@ def build_args_from_sidebar(cursor, conn, is_admin, data_dir='./data'):
 
             if "#" in _df.columns and "Registry Rank" not in _df.columns:
                 _df["Registry Rank"] = _df["#"]
+
+            from otitenet.app.services.repeat_recommendations import rank_models
+            _df = rank_models(_df)
 
             # Sort by validation MCC first (fallback to MCC), keeping the registry
             # rank as the displayed model number when available.
@@ -1297,6 +1344,23 @@ def build_args_from_sidebar(cursor, conn, is_admin, data_dir='./data'):
             cols = ["#"] + [col for col in _df.columns if col != "#"]
             _df = _df[cols]
 
+            inventory_columns = [
+                column for column in (
+                    "#", "Model ID", "Model Name", "Support", "Repeat",
+                    "Inference Train Samples", "N_Calibration", "Repeat Count", "Repeat SD", "Valid MCC", "Valid AUC",
+                ) if column in _df.columns
+            ]
+            st.caption(
+                f"{len(_df)} selectable model artifact(s) across all model names and Support levels."
+            )
+            if inventory_columns:
+                st.dataframe(
+                    _df[inventory_columns],
+                    use_container_width=True,
+                    hide_index=True,
+                    height=min(420, 38 + 35 * min(len(_df), 10)),
+                )
+
             key_to_row = {}
             key_to_label = {}
             model_number_map = {}
@@ -1309,14 +1373,27 @@ def build_args_from_sidebar(cursor, conn, is_admin, data_dir='./data'):
                 key_to_row[selection_key] = rd
                 model_num = rd.get("#", "?")
                 model_number_map[selection_key] = model_num
-                # Show Model ID in the label if available
-                if model_id is not None and not pd.isna(model_id):
-                    key_to_label[selection_key] = f"Model ID: {model_id} (#{model_num})"
-                else:
-                    key_to_label[selection_key] = f"#{model_num}"
+                model_label = str(_first_value(rd.get("Model Name"), default="model"))
+                support_label = str(_first_value(rd.get("Support"), default="")).strip()
+                repeat_value = rd.get("Repeat")
+                repeat_label = ""
+                try:
+                    if repeat_value is not None and not pd.isna(repeat_value):
+                        repeat_label = f"R{int(float(repeat_value))}"
+                except Exception:
+                    pass
+                details = [model_label]
+                if support_label:
+                    details.append(f"Support {support_label}")
+                if repeat_label:
+                    details.append(repeat_label)
+                key_to_label[selection_key] = f"#{model_num} · " + " · ".join(details)
             st.session_state['model_number_map'] = model_number_map
             st.session_state['best_models_table'] = _df.copy()
             st.session_state['best_models_table_metric'] = get_model_order_metric()
+            # Keep a task-wide ranking source for the legacy parameter dropdowns below.
+            # Values are ordered by the best validation MCC they achieved at any support fraction.
+            st.session_state['sidebar_parameter_rank_source'] = _df.copy()
 
             # Auto-apply the top-ranked model so defaults come from Quick Model Selection
             if not selected_params and len(_df) > 0:
@@ -1353,6 +1430,9 @@ def build_args_from_sidebar(cursor, conn, is_admin, data_dir='./data'):
                 except Exception as auto_exc:
                     st.warning(f"Could not auto-apply best model: {auto_exc}")
 
+            for selection, model_row in key_to_row.items():
+                if model_row.get('Repeat Count', 1) > 1:
+                    key_to_label[selection] += f" | all {int(model_row['Repeat Count'])} repeats; validation mean"
             sidebar_options = _unique_preserve_order(list(key_to_row.keys()))
             
             try:
@@ -1380,7 +1460,7 @@ def build_args_from_sidebar(cursor, conn, is_admin, data_dir='./data'):
                 st.session_state['sidebar_best_model_key'] = sidebar_options[0] if sidebar_options else None
 
             selected_key = st.selectbox(
-                "Select from best models:",
+                "Model to use for inference / head work:",
                 options=sidebar_options,
                 format_func=lambda k: key_to_label.get(k, str(k)),
                 index=0,
@@ -1464,17 +1544,9 @@ def build_args_from_sidebar(cursor, conn, is_admin, data_dir='./data'):
                     if model_dict.get('Head N Aug') is not None:
                         st.session_state['sidebar_classification_head_n_aug'] = model_dict.get('Head N Aug')
 
-                    # Eagerly sync key UI widgets so the next run reflects selection immediately
-                    try:
-                        _ds_val = model_dict.get('Dataset')
-                        _all_ds = [d for d in _available_dataset_paths(data_dir) if d != 'otite_ds_-1']
-                        if _ds_val and _ds_val in _all_ds:
-                            st.session_state['dataset_selectbox'] = _ds_val
-                        elif _all_ds:
-                            # Resolved dataset not in session yet — wipe stale value so choose_dataset picks correctly
-                            st.session_state.pop('dataset_selectbox', None)
-                    except Exception:
-                        pass
+                    # The dataset path is provenance on the selected model row;
+                    # it is no longer a separate user-facing browsing choice.
+                    st.session_state.pop('dataset_selectbox', None)
                     try:
                         if _has_value(model_dict.get('Task')):
                             st.session_state['production_task'] = model_dict['Task']
@@ -1497,7 +1569,6 @@ def build_args_from_sidebar(cursor, conn, is_admin, data_dir='./data'):
                         pass
                     # Other selectors (best-effort; choose_dataset etc. will validate on rerun)
                     for key_name, dict_key in [
-                        ('model_name_selectbox', 'Model Name'),
                         ('fgsm_selectbox', 'FGSM'),
                         ('n_calibration_selectbox', 'N_Calibration'),
                         ('classif_loss_selectbox', 'Classif_Loss'),
@@ -1637,6 +1708,25 @@ def build_args_from_sidebar(cursor, conn, is_admin, data_dir='./data'):
         except Exception as e:
             st.warning(f"Could not load models: {e}")
 
+        # A task-wide row selection owns the concrete model and dataset path.
+        # Rebind the legacy argument-builder locals after auto-selection or a
+        # previous Apply action so downstream inference loads the chosen row.
+        selected_model_name = _first_value(
+            selected_params.get("Model Name"), selected_params.get("model_name")
+        )
+        if _has_value(selected_model_name):
+            model_name = str(selected_model_name)
+        selected_dataset = _canonical_dataset_path(
+            _first_value(
+                selected_params.get("Dataset"),
+                selected_params.get("Artifact Dataset"),
+                selected_params.get("Combo Dataset"),
+            )
+        )
+        if selected_dataset:
+            selected_path = selected_dataset
+            dataset_segment = selected_dataset
+        model_dataset_base = os.path.join(model_dir, model_name, dataset_segment)
 
         st.divider()
 
@@ -1653,10 +1743,7 @@ def build_args_from_sidebar(cursor, conn, is_admin, data_dir='./data'):
         else:
             # Fallback: use first available split subfolder if present
             dataset_base = os.path.join(model_dir, model_name, dataset_segment)
-            split_folders = [
-                d for d in os.listdir(dataset_base)
-                if d.startswith("split_") and os.path.isdir(os.path.join(dataset_base, d))
-            ] if os.path.isdir(dataset_base) else []
+            split_folders = _cached_subdirs(dataset_base, "split_")
             if split_folders:
                 model_dataset_dir = os.path.join(dataset_base, split_folders[0])
                 split_segment = split_folders[0]
@@ -1665,10 +1752,7 @@ def build_args_from_sidebar(cursor, conn, is_admin, data_dir='./data'):
                 split_segment = None
 
         # ---- nsize selectbox: scan filesystem for available nsize dirs ---- #
-        available_nsize_dirs = sorted([
-            d for d in os.listdir(model_dataset_dir)
-            if os.path.isdir(os.path.join(model_dataset_dir, d)) and d.startswith('nsize')
-        ]) if os.path.isdir(model_dataset_dir) else []
+        available_nsize_dirs = _cached_subdirs(model_dataset_dir, 'nsize')
         available_sizes = []
         for d in available_nsize_dirs:
             try:
@@ -1704,15 +1788,14 @@ def build_args_from_sidebar(cursor, conn, is_admin, data_dir='./data'):
 
         # ---- FGSM selection ---- #
         # Look for fgsm* directories under model_dataset_dir (now inside nsize dir)
-        possible_fgsm = sorted([
-            d for d in os.listdir(model_dataset_dir)
-            if os.path.isdir(os.path.join(model_dataset_dir, d)) and d.startswith('fgsm')
-        ]) if os.path.isdir(model_dataset_dir) else []
+        possible_fgsm = _cached_subdirs(model_dataset_dir, 'fgsm')
         if possible_fgsm:
             fgsm_list = possible_fgsm
         else:
             fgsm_list = [str(_first_value(selected_params.get("FGSM"), selected_params.get("fgsm"), default="0"))]
             st.caption("No FGSM mirror folders found; using registry value.")
+        _rank_df = st.session_state.get('sidebar_parameter_rank_source')
+        fgsm_list = _order_sidebar_options_by_best_valid(fgsm_list, _rank_df, 'FGSM', prefix='fgsm')
 
         fgsm_default = selected_params.get("FGSM")
         sync_value('fgsm_selectbox', fgsm_default)
@@ -1720,40 +1803,44 @@ def build_args_from_sidebar(cursor, conn, is_admin, data_dir='./data'):
         fgsm = st.selectbox("fgsm", fgsm_list, key="fgsm_selectbox")
 
         n_cal_dir = os.path.join(model_dataset_dir, fgsm)
-        n_calibration_list = sorted(os.listdir(n_cal_dir)) if os.path.isdir(n_cal_dir) else []
+        n_calibration_list = _cached_subdirs(n_cal_dir)
         if not n_calibration_list:
             n_calibration_list = [str(_first_value(selected_params.get("n_cal"), selected_params.get("N_Calibration"), selected_params.get("n_calibration"), default="0"))]
             st.caption("No calibration mirror folders found; using registry value.")
+        n_calibration_list = _order_sidebar_options_by_best_valid(n_calibration_list, _rank_df, 'N_Calibration', prefix='ncal')
         n_calibration_default = _first_value(selected_params.get("n_cal"), selected_params.get("N_Calibration"))
         sync_value('n_calibration_selectbox', n_calibration_default)
         _safe_selectbox_sync('n_calibration_selectbox', n_calibration_list, n_calibration_default)
         n_calibration = st.selectbox("n_calibration", n_calibration_list, key="n_calibration_selectbox")
 
         classif_dir = os.path.join(n_cal_dir, n_calibration)
-        classif_loss_list = sorted(os.listdir(classif_dir)) if os.path.isdir(classif_dir) else []
+        classif_loss_list = _cached_subdirs(classif_dir)
         if not classif_loss_list:
             classif_loss_list = [str(_first_value(selected_params.get("classif_loss"), selected_params.get("Classif_Loss"), default="triplet"))]
             st.caption("No classif_loss mirror folders found; using registry value.")
+        classif_loss_list = _order_sidebar_options_by_best_valid(classif_loss_list, _rank_df, 'Classif_Loss')
         classif_loss_default = _first_value(selected_params.get("classif_loss"), selected_params.get("Classif_Loss"))
         sync_value('classif_loss_selectbox', classif_loss_default)
         _safe_selectbox_sync('classif_loss_selectbox', classif_loss_list, classif_loss_default)
         classif_loss = st.selectbox("classif_loss", classif_loss_list, key="classif_loss_selectbox")
 
         dloss_dir = os.path.join(classif_dir, classif_loss)
-        dloss_list = sorted(os.listdir(dloss_dir)) if os.path.isdir(dloss_dir) else []
+        dloss_list = _cached_subdirs(dloss_dir)
         if not dloss_list:
             dloss_list = [str(_first_value(selected_params.get("DLoss"), selected_params.get("dloss"), default="triplet"))]
             st.caption("No dloss mirror folders found; using registry value.")
+        dloss_list = _order_sidebar_options_by_best_valid(dloss_list, _rank_df, 'DLoss')
         dloss_default = selected_params.get("DLoss")
         sync_value('dloss_selectbox', dloss_default)
         _safe_selectbox_sync('dloss_selectbox', dloss_list, dloss_default)
         dloss = st.selectbox("dloss", dloss_list, key="dloss_selectbox")
 
         proto_dir = os.path.join(dloss_dir, dloss)
-        prototypes_list = sorted(os.listdir(proto_dir)) if os.path.isdir(proto_dir) else []
+        prototypes_list = _cached_subdirs(proto_dir)
         if not prototypes_list:
             prototypes_list = [str(_first_value(selected_params.get("Prototypes"), selected_params.get("prototypes_to_use"), default="class"))]
             st.caption("No prototype mirror folders found; using registry value.")
+        prototypes_list = _order_sidebar_options_by_best_valid(prototypes_list, _rank_df, 'Prototypes', prefix='prototypes_')
 
         prototypes_default = selected_params.get("Prototypes")
 
@@ -1779,20 +1866,22 @@ def build_args_from_sidebar(cursor, conn, is_admin, data_dir='./data'):
         )
 
         npos_dir = os.path.join(proto_dir, prototypes_to_use)
-        n_positives_list = sorted(os.listdir(npos_dir)) if os.path.isdir(npos_dir) else []
+        n_positives_list = _cached_subdirs(npos_dir)
         if not n_positives_list:
             n_positives_list = [str(_first_value(selected_params.get("NPos"), selected_params.get("n_positives"), default="1"))]
             st.caption("No npos mirror folders found; using registry value.")
+        n_positives_list = _order_sidebar_options_by_best_valid(n_positives_list, _rank_df, 'NPos', prefix='npos')
         npos_default = str(selected_params.get("NPos")) if selected_params.get("NPos") is not None else None
         sync_value('npos_selectbox', npos_default)
         _safe_selectbox_sync('npos_selectbox', n_positives_list, npos_default)
         n_positives = st.selectbox('npos', n_positives_list, key="npos_selectbox")
 
         nneg_dir = os.path.join(npos_dir, n_positives)
-        n_negatives_list = sorted(os.listdir(nneg_dir)) if os.path.isdir(nneg_dir) else []
+        n_negatives_list = _cached_subdirs(nneg_dir)
         if not n_negatives_list:
             n_negatives_list = [str(_first_value(selected_params.get("NNeg"), selected_params.get("n_negatives"), default="1"))]
             st.caption("No nneg mirror folders found; using registry value.")
+        n_negatives_list = _order_sidebar_options_by_best_valid(n_negatives_list, _rank_df, 'NNeg', prefix='nneg')
         nneg_default = str(selected_params.get("NNeg")) if selected_params.get("NNeg") is not None else None
         sync_value('nneg_selectbox', nneg_default)
         _safe_selectbox_sync('nneg_selectbox', n_negatives_list, nneg_default)
@@ -1827,7 +1916,7 @@ def build_args_from_sidebar(cursor, conn, is_admin, data_dir='./data'):
             value=st.session_state.get('train_datasets_input', str(train_datasets_default or "")),
             key="train_datasets_input",
             disabled=True,
-            help="Chosen from existing saved train/valid/test combinations above.",
+            help="Loaded from the selected task model and its saved dataset provenance.",
         )
         test_dataset_default = selected_params.get('test_dataset', valid_dataset)
         if should_sync and test_dataset_default is not None:
@@ -1837,7 +1926,7 @@ def build_args_from_sidebar(cursor, conn, is_admin, data_dir='./data'):
             value=st.session_state.get('test_dataset_input', str(test_dataset_default or "")),
             key="test_dataset_input",
             disabled=True,
-            help="Chosen from existing saved train/valid/test combinations above.",
+            help="Loaded from the selected task model and its saved dataset provenance.",
         )
         dist_fct_options = ['euclidean', 'cosine']
         dist_fct_default = str(_first_value(selected_params.get('dist_fct'), selected_params.get('Dist_Fct'), default='euclidean')).strip().lower()

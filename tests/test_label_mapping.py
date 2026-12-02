@@ -41,6 +41,10 @@ class LabelMappingTests(unittest.TestCase):
 
         self.assertEqual(labels_for_task("notNormal"), ("Normal", "NotNormal"))
         self.assertEqual(labels_for_task("otite_four_class"), ("Normal", "NotNormal", "Wax", "Tube"))
+        self.assertEqual(
+            labels_for_task("four_classes_082826_r5holdout"),
+            ("Normal", "NotNormal", "Wax", "Tube"),
+        )
 
     def test_known_dataset_spellings_are_supported(self):
         aliases = {

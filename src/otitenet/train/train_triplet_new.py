@@ -768,6 +768,11 @@ def _resolve_strategy_label(classif_loss, knn):
     return "unknown"
 
 
+from otitenet.utils.experiment_contract import fgsm_step, write_provenance, FixedHyperparameters
+from otitenet.ml.matching_networks import MatchingAttentionClassifier, matching_negative_log_likelihood
+from otitenet.ml.matching_networks_torch import episodic_matching_loss
+
+
 class TrainAE:
     def _append_completed_run_csv(self, params, best_vals, batch_metrics, run_uuid, final_status, final_error):
         """
@@ -1066,6 +1071,7 @@ class TrainAE:
         self._ensure_timing_files()
         if not getattr(self, 'complete_log_path', None):
             return
+        write_provenance(self.complete_log_path, self.args)
         metadata_path = os.path.join(self.complete_log_path, 'run_metadata.json')
         try:
             args_dict = {
@@ -1105,6 +1111,7 @@ class TrainAE:
                             int(getattr(self.args, 'new_size', 224)),
                         ),
                         normalize=getattr(self.args, 'normalize', 'no'),
+                        base_resize_size=getattr(self.args, 'base_resize_size', 64),
                     )
                 ),
             }
@@ -1117,6 +1124,7 @@ class TrainAE:
     def _update_run_metadata_status(self, run_status, error_message=None):
         if not getattr(self, 'complete_log_path', None):
             return
+        write_provenance(self.complete_log_path, self.args)
         metadata_path = os.path.join(self.complete_log_path, 'run_metadata.json')
         try:
             payload = {}
@@ -1198,6 +1206,7 @@ class TrainAE:
                             int(getattr(self.args, 'new_size', 224)),
                         ),
                         normalize=getattr(self.args, 'normalize', 'no'),
+                        base_resize_size=getattr(self.args, 'base_resize_size', 64),
                     )
                 ),
                 'calibration_manifest_path': self._json_safe(getattr(self.args, 'calibration_manifest_path', '')),
@@ -1516,13 +1525,12 @@ class TrainAE:
 
     def make_triplet_loss(self, dist_fct, params):
         if self.args.n_positives + self.args.n_negatives > 2:
-            self.triplet_loss = TupletLoss(margin=params['margin'])
-            self.triplet_dloss = TupletLoss(margin=params['dmargin'])
-        elif self.args.classif_loss == 'softmax_contrastive':
+            raise ValueError('Dataset1 currently supplies one positive and one negative; use n_positives=n_negatives=1')
+        elif self.args.classif_loss in ['softmax_contrastive', 'softmax_contrastive_mlp']:
             self.triplet_loss = SoftmaxContrastiveLoss(
                 temperature=params['smoothing'], distance_metric=params['dist_fct']
             )
-        elif self.args.classif_loss in ['triplet']:
+        elif self.args.classif_loss in ['triplet', 'triplet_mlp']:
             self.triplet_loss = nn.TripletMarginWithDistanceLoss(
                 distance_function=dist_fct, margin=params['margin'], swap=False
             )
@@ -1613,6 +1621,8 @@ class TrainAE:
             loggers['logger'] = _make_summary_writer(f'{self.complete_log_path}/traces', enabled=self.log_tb)
             # sceloss = nn.CrossEntropyLoss(label_smoothing=params['smoothing'])
             optimizer_model = get_optimizer(self.model, params['lr'], params['wd'], params['optimizer_type'])
+            if self.arcloss is not None:
+                optimizer_model.add_param_group({'params': list(self.arcloss.parameters())})
             self.scheduler = ReduceLROnPlateau(optimizer_model, mode='max', factor=0.1, patience=10)  # Reduce on plateau
             if torch.cuda.is_available() and str(self.args.device).startswith('cuda'):
                 reset_gpu_peak(self.args.device)
@@ -1630,18 +1640,36 @@ class TrainAE:
             warmup = 0
             prev_epoch_end = None
             best_lists = {}
-            for epoch in range(0, self.args.n_epochs):
+            support_epochs = int(getattr(self.args, 'support_final_epochs', 0))
+            in_support_phase = False
+            support_done = 0
+            for epoch in range(0, self.args.n_epochs + support_epochs):
                 self.epoch = epoch
                 epoch_start = time.perf_counter()
                 gap_prev = 0.0 if prev_epoch_end is None else max(0.0, epoch_start - prev_epoch_end)
                 best_update_s = 0.0
-                if early_stop_counter >= self.args.early_stop:
-                    if self.verbose > 0:
-                        print('EARLY STOPPING.', epoch)
+                if not in_support_phase and support_epochs > 0 and (epoch >= self.args.n_epochs or early_stop_counter >= self.args.early_stop):
+                    self.model.load_state_dict(torch.load(f'{self.complete_log_path}/model.pth', map_location=self.args.device))
+                    in_support_phase = True
+                    early_stop_counter = 0
+                    # Keep validation-based selection across both stages; the final
+                    # adapted checkpoint must beat the base checkpoint to replace it.
+                if in_support_phase:
+                    if support_done >= support_epochs:
+                        break
+                    support_done += 1
+                    loaders = get_images_loaders(data=self.data, batch_encoder=self._batch_encoder,
+                        random_recs=self.args.random_recs, weighted_sampler=self.args.weighted_sampler,
+                        is_transform=1, samples_weights=self.samples_weights, epoch=epoch,
+                        unique_labels=self.unique_labels, triplet_dloss='no', prototypes_to_use='no',
+                        prototypes={'combined':{},'class':{},'batch':{}}, bs=self.args.bs,
+                        size=self.args.new_size, normalize=self.args.normalize, n_aug=params.get('n_aug',1),
+                        support_triplet_mode=self.args.support_triplet_mode)
+                elif early_stop_counter >= self.args.early_stop:
                     break
                 lists, traces = get_empty_traces()
                 self.model.train()
-                if self.args.dloss == 'no':
+                if in_support_phase or self.args.dloss == 'no' or float(params['gamma']) == 0:
                     train_groups = ['train']
                 else:
                     train_groups = ['all', 'train']
@@ -1675,6 +1703,7 @@ class TrainAE:
                 t_eval_start = time.perf_counter()
                 classifier_fit_s = 0.0
                 self._embedding_classifier_cache = {}
+                best_lists['train'] = self._refresh_reference_bank(loaders['reference'], lists)
                 self.set_prototypes('train', best_lists['train'])
                 # Run predict to accumulate encodings first
                 _, best_lists['valid'], _, knn = self.predict('valid', loaders['valid'], lists, traces)
@@ -1771,6 +1800,10 @@ class TrainAE:
                     self.best_mcc = values['valid']['mcc'][-1]
                     model_path = f'{self.complete_log_path}/model.pth'
                     torch.save(self.model.state_dict(), model_path)
+                    if self.arcloss is not None:
+                        torch.save(self.arcloss.state_dict(), os.path.join(self.complete_log_path, 'metric_loss.pth'))
+                    if hasattr(self, '_matching_bank'):
+                        np.savez_compressed(os.path.join(self.complete_log_path, 'matching_support.npz'), **self._matching_bank)
                     self._log_file_event('model_checkpoint', model_path)
                     self.save_prototypes(self.complete_log_path)
                     self.save_samples_weights(self.complete_log_path)
@@ -2009,6 +2042,7 @@ class TrainAE:
                     oom_gpu_used_at_failure_mb=(f"{stats.get('used_mb', 0.0):.2f}" if stats else None),
                 )
             self._update_run_metadata_status('failed', error_message=str(e))
+            raise RuntimeError('Training failed; partial checkpoints are not completed trials') from e
 
         lists, traces = get_empty_traces()
         # values, _, _, _ = get_empty_dicts()  # Pas élégant
@@ -2034,9 +2068,15 @@ class TrainAE:
         print("Running train loop snapshot + train/valid/test predictions...")
         best_lists = {}
         with torch.no_grad():
-            _, _, _ = self.loop('train', optimizer_model, params['gamma'], loaders['train'], lists, traces)
+            self._embedding_classifier_cache = {}
+            self._refresh_reference_bank(loaders['reference'], lists)
+            empty, _ = get_empty_traces()
+            lists['train'] = empty['train']
             for group in ["train", "valid", "test"]:
-                _, best_lists[group], traces, knn = self.predict(group, loaders[group], lists, traces)
+                evaluation_loader = loaders['reference'] if group == 'train' else loaders[group]
+                _, best_lists[group], traces, knn = self.predict(group, evaluation_loader, lists, traces)
+            if hasattr(self, '_matching_bank'):
+                np.savez_compressed(os.path.join(self.complete_log_path, 'matching_support.npz'), **self._matching_bank)
             batch_metrics = get_batch_metrics(lists)
             for key, value in batch_metrics.items():
                 traces[key] = value
@@ -2386,7 +2426,7 @@ class TrainAE:
     def set_arcloss(self):
         if self.args.classif_loss == 'arcface':
             self.arcloss = ArcFaceLoss(
-                get_n_features(self.args.model_name),
+                int(self.model.linear.in_features),
                 len(self.unique_labels),
                 s=30,
                 m=0.5,
@@ -2394,7 +2434,7 @@ class TrainAE:
             )
         elif self.args.classif_loss == 'arcfacewithsubcenters':
             self.arcloss = ArcFaceLossWithSubcenters(
-                get_n_features(self.args.model_name),
+                int(self.model.linear.in_features),
                 len(self.unique_labels),
                 s=30,
                 m=0.5,
@@ -2403,7 +2443,7 @@ class TrainAE:
             )
         elif self.args.classif_loss == 'ArcFaceLossWithHSM':
             self.arcloss = ArcFaceLossWithHSM(
-                get_n_features(self.args.model_name),
+                int(self.model.linear.in_features),
                 len(self.unique_labels),
                 s=30,
                 m=0.5,
@@ -2412,7 +2452,7 @@ class TrainAE:
             )
         elif self.args.classif_loss == 'arcfacewithsubcentersHSM':
             self.arcloss = ArcFaceLossWithSubcentersHSM(
-                get_n_features(self.args.model_name),
+                int(self.model.linear.in_features),
                 len(self.unique_labels),
                 s=30,
                 m=0.5,
@@ -2623,9 +2663,11 @@ class TrainAE:
         return tensor
 
     def get_losses(self, enc, to_rec, not_to_rec, pos_batch_sample, neg_batch_sample, dpreds, domains, labels, group):
-        if self.args.classif_loss == 'cosine':
+        if self.args.classif_loss == 'matching_nll':
+            classif_loss = episodic_matching_loss(enc, labels.to(enc.device), getattr(self, '_episode_names', None), temperature=getattr(self.args, 'matching_temperature', 0.1), metric=getattr(self.args, 'matching_metric', 'cosine'))
+        elif self.args.classif_loss == 'cosine':
             classif_loss = 1 - torch.nn.functional.cosine_similarity(enc, self.model(to_rec)).mean()
-        elif self.args.classif_loss == 'triplet' or self.args.classif_loss == 'softmax_contrastive':
+        elif self.args.classif_loss in ['triplet', 'softmax_contrastive', 'triplet_mlp', 'softmax_contrastive_mlp']:
             not_to_rec = not_to_rec.to(self.args.device).float()
             not_to_rec = not_to_rec.requires_grad_(True)
             if self.args.prototypes_to_use in ['no', 'batch'] or self.epoch == 0: # On the first epoch, we don't use prototypes but regular triplet loss	
@@ -2638,6 +2680,8 @@ class TrainAE:
                 pos_enc = self._ensure_embedding(to_rec)
                 neg_enc = self._ensure_embedding(not_to_rec)
             classif_loss = self.triplet_loss(enc, pos_enc, neg_enc)
+            if self.args.classif_loss.endswith('_mlp'):
+                classif_loss = classif_loss + torch.nn.functional.cross_entropy(self.model.linear(enc), labels.to(enc.device).long())
         elif self.args.classif_loss in ['ce', 'hinge']:
             if enc.dim() != 2:
                 raise RuntimeError(
@@ -2656,10 +2700,7 @@ class TrainAE:
 
         elif 'arcfacewithsubcenters' in self.args.classif_loss:
             classif_loss, subcenters = self.arcloss(enc, labels)
-            if 'subcenters' in lists[group]:
-                lists[group]['subcenters'] += [_tensor_to_numpy(subcenters)]
-            else:
-                lists[group]['subcenters'] = [_tensor_to_numpy(subcenters)]
+            # Subcenter assignments are diagnostic; get_losses has no lists argument.
 
         elif 'arcface' in self.args.classif_loss:
             classif_loss = self.arcloss(enc, labels)
@@ -2706,11 +2747,12 @@ class TrainAE:
         total_batches = len(loader)
         # with tqdm(total=len(loader), position=0, leave=True) as pbar:
         for i, batch in enumerate(loader):
-            self._print_batch_progress(group, i, total_batches)
+            # self._print_batch_progress(group, i, total_batches)
             # if group in ['train']:
             if self.model.training:
                 optimizer_model.zero_grad()
             data, names, labels, _, old_labels, domain, to_rec, not_to_rec, pos_batch_sample, neg_batch_sample = batch
+            self._episode_names = list(map(str, names))
             data = data.to(self.args.device).float()
             data = data.requires_grad_(True)
             to_rec = to_rec.to(self.args.device).float()
@@ -2773,19 +2815,15 @@ class TrainAE:
                         else:
                             dloss.backward()
                 if self.args.fgsm:
-                    adv_data = data + self.params['epsilon'] * data.grad.sign()
-                    adv_data = torch.clamp(adv_data, -1, 1)
+                    adv_data = fgsm_step(data, data.grad, self.params['epsilon'], self.args.normalize)
                     with self._autocast_context():
                         enc, dpreds = self.model(adv_data)
-                    enc = enc.detach()
                     if group in ['train']:
                         if i == 0 and int(getattr(self.args, 'save_debug_images', 0)):
                             save_tensor(adv_data[0], f'{self.complete_log_path}/{group}_adv_data.png')
-                        if self.args.classif_loss not in ['ce', 'hinge', 'arcface', 'arcfacewithsubcenters']:
-                            adv_to_rec = to_rec + self.params['epsilon'] * to_rec.grad.sign()
-                            adv_to_rec = torch.clamp(adv_to_rec, -1, 1)
-                            adv_not_to_rec = not_to_rec + self.params['epsilon'] * not_to_rec.grad.sign()
-                            adv_not_to_rec = torch.clamp(adv_not_to_rec, -1, 1)
+                        if self.args.classif_loss not in ['ce', 'hinge', 'arcface', 'arcfacewithsubcenters', 'matching_nll']:
+                            adv_to_rec = fgsm_step(to_rec, to_rec.grad, self.params['epsilon'], self.args.normalize)
+                            adv_not_to_rec = fgsm_step(not_to_rec, not_to_rec.grad, self.params['epsilon'], self.args.normalize)
                             adv_to_rec = adv_to_rec.detach()
                             adv_not_to_rec = adv_not_to_rec.detach()
                         else:
@@ -2799,11 +2837,9 @@ class TrainAE:
                             (0.1 * adv_classif_loss).backward()
                         del adv_data, adv_to_rec, adv_not_to_rec, adv_classif_loss
                     elif group in ['all']:
-                        if self.args.classif_loss in ['inverseTriplet', 'inverse_softmax_contrastive']:
-                            adv_pos_batch_sample = pos_batch_sample + self.params['epsilon'] * pos_batch_sample.grad.sign()
-                            adv_pos_batch_sample = torch.clamp(adv_pos_batch_sample, -1, 1)
-                            adv_neg_batch_sample = neg_batch_sample + self.params['epsilon'] * neg_batch_sample.grad.sign()
-                            adv_neg_batch_sample = torch.clamp(adv_neg_batch_sample, -1, 1)
+                        if self.args.dloss in ['inverseTriplet', 'inverse_softmax_contrastive']:
+                            adv_pos_batch_sample = fgsm_step(pos_batch_sample, pos_batch_sample.grad, self.params['epsilon'], self.args.normalize)
+                            adv_neg_batch_sample = fgsm_step(neg_batch_sample, neg_batch_sample.grad, self.params['epsilon'], self.args.normalize)
                             adv_pos_batch_sample = adv_pos_batch_sample.detach()
                             adv_neg_batch_sample = adv_neg_batch_sample.detach()
                         else:
@@ -2812,9 +2848,9 @@ class TrainAE:
                         with self._autocast_context():
                             _, adv_dloss = self.get_losses(enc, to_rec, not_to_rec, adv_pos_batch_sample, adv_neg_batch_sample, dpreds, domains, labels, group)
                         if self.use_grad_scaler:
-                            self.grad_scaler.scale(0.1 * adv_dloss).backward()
+                            self.grad_scaler.scale(0.1 * gamma * adv_dloss).backward()
                         else:
-                            (0.1 * adv_dloss).backward()
+                            (0.1 * gamma * adv_dloss).backward()
                         del adv_data, adv_pos_batch_sample, adv_neg_batch_sample, adv_dloss
                 del dloss
 
@@ -2865,7 +2901,7 @@ class TrainAE:
         total_batches = len(loader)
         # with tqdm(total=len(loader), position=0, leave=True) as pbar:
         for i, batch in enumerate(loader):
-            self._print_batch_progress(group, i, total_batches)
+            # self._print_batch_progress(group, i, total_batches)
             # if group in ['train']:
             if self.model.training:
                 optimizer_model.zero_grad()
@@ -2923,7 +2959,7 @@ class TrainAE:
             traces[group]['dom_acc'] += [np.mean([0 if pred != dom else 1 for pred, dom in
                                                 zip(dpreds_np.argmax(1),
                                                     _tensor_to_numpy(domains.argmax(1)))])]
-            traces[group]['closs'] += [0]
+            traces[group]['closs'] += [matching_negative_log_likelihood(proba, label_np, classes=np.arange(self.n_cats))]
             traces[group]['dloss'] += [dloss.item()]
             if self.model.training:
                 if group in ['calibration', 'train']:
@@ -3185,6 +3221,52 @@ class TrainAE:
             'params': best_params
         }
 
+    @torch.no_grad()
+    def _refresh_reference_bank(self, loader, lists):
+        self.model.eval()
+        reference, _ = get_empty_traces()
+        for batch in loader:
+            data, names, labels, _, old_labels, domains, *_ = batch
+            enc, dpreds = self.model(data.to(self.args.device).float())
+            domain_onehot = to_categorical(domains.long(), self.n_batches)
+            self._append_batch_outputs(reference, 'train', _tensor_to_numpy(domain_onehot),
+                _tensor_to_numpy(labels), _tensor_to_numpy(enc), names, old_labels)
+        expected = list(map(str, self.data['names']['train']))
+        actual = list(map(str, np.concatenate(reference['train']['names'])))
+        if actual != expected:
+            raise RuntimeError('Reference bank does not match the complete ordered training split')
+        self._reference_train = reference['train']
+        lists['train'] = reference['train']
+        return lists
+
+    def _matching_classifier(self, embeddings, labels):
+        names = np.asarray(self.data['names']['train'], dtype=str)
+        domains = np.asarray(self.data['batches']['train'], dtype=str)
+        labels = np.asarray(labels)
+        if len(embeddings) != len(labels) or len(embeddings) != len(names) or len(embeddings) != len(domains):
+            raise RuntimeError(
+                'Matching support bank inputs are misaligned: '
+                f'embeddings={len(embeddings)} labels={len(labels)} names={len(names)} domains={len(domains)}'
+            )
+        mask = domains == 'inference'
+        expected = int(self.args.n_calibration)
+        if int(mask.sum()) != expected:
+            raise RuntimeError('Matching support count does not equal permitted target count')
+        if not mask.any():
+            # Explicit source-only reference condition, not a fabricated target support set.
+            mask = domains != 'inference'
+        if len(set(labels[mask].tolist())) < 2:
+            raise ValueError('Matching support bank requires at least two target classes')
+        self._matching_bank = dict(embeddings=embeddings[mask], labels=labels[mask],
+                                  names=names[mask], classes=np.arange(self.n_cats),
+                                  temperature=float(getattr(self.args,'matching_temperature',0.1)),
+                                  metric=str(getattr(self.args,'matching_metric','cosine')),
+                                  scope='target_support' if expected else 'source_only')
+        return MatchingAttentionClassifier(embeddings[mask], labels[mask],
+            classes=np.arange(self.n_cats), temperature=self._matching_bank['temperature'],
+            metric=self._matching_bank['metric'])
+
+    @torch.no_grad()
     def predict(self, group, loader, lists, traces):
 
         """
@@ -3214,8 +3296,9 @@ class TrainAE:
                     return None
             return None
 
-        train_encs = _safe_concat(lists['train']['encoded_values'])
-        train_cats = _safe_concat(lists['train']['cats'])
+        bank = getattr(self, '_reference_train', lists['train'])
+        train_encs = _safe_concat(bank['encoded_values'])
+        train_cats = _safe_concat(bank['cats'])
                 
         # Decide which classifier to use
         use_prototypes = (self.args.prototypes_to_use in ['combined', 'class'] and 
@@ -3225,8 +3308,10 @@ class TrainAE:
                   getattr(self.args, 'prototype_kind', 'distance').lower() == 'kde')
         use_embedding_classifier = (self.args.classif_loss not in ['ce', 'hinge'] and not use_prototypes and not use_kde)
         siamese_inference = str(getattr(self.args, 'siamese_inference', 'linearsvc')).strip().lower()
-        if siamese_inference not in ['knn', 'mlp_head', 'linearsvc', 'logisticregression']:
-            siamese_inference = 'linearsvc'
+        if siamese_inference not in ['knn', 'mlp_head', 'linearsvc', 'logisticregression', 'prototype', 'matching_networks', 'matching_attention']:
+            raise ValueError(f'Unsupported inference head: {siamese_inference}')
+        if siamese_inference.startswith('matching') and (use_prototypes or self.args.classif_loss in ['ce', 'hinge']):
+            raise ValueError('Matching attention cannot be combined with a prototype or CE classifier head')
         
         # Initialize classifiers
         KNeighborsClassifier = None
@@ -3257,6 +3342,9 @@ class TrainAE:
                     embedding_classifier, embedding_classifier_kind = cached
                     print(f"Reusing {embedding_classifier_kind} classifier on embeddings (train_n={train_encs.shape[0]}, fit_s=0.000)")
 
+                if embedding_classifier is None and siamese_inference.startswith('matching'):
+                    embedding_classifier = self._matching_classifier(train_encs, train_cats)
+                    embedding_classifier_kind = siamese_inference
                 if embedding_classifier is None and siamese_inference == 'mlp_head':
                     try:
                         fit_start = time.perf_counter()
@@ -3277,13 +3365,12 @@ class TrainAE:
                         embedding_classifier_kind = 'mlp_head'
                         print(f"Using MLP head on embeddings (train_n={train_encs.shape[0]}, fit_s={classifier_fit_s:.3f})")
                     except Exception as e:
-                        print(f"MLP head fitting failed, falling back to KNN: {e}")
-                        siamese_inference = 'knn'
+                        raise RuntimeError('MLP head fitting failed; refusing to substitute KNN') from e
 
                 if embedding_classifier is None and siamese_inference == 'knn':
                     requested_k = self.params.get('n_neighbors', 0)
                     if requested_k is None or requested_k <= 0:
-                        requested_k = min(25, max(1, train_encs.shape[0]))
+                        requested_k = min(5 if self.args.auto_select_k else 25, max(1, train_encs.shape[0]))
                         self.params['n_neighbors'] = requested_k
                     k_val = min(requested_k, max(1, train_encs.shape[0]))
                     fit_start = time.perf_counter()
@@ -3324,7 +3411,7 @@ class TrainAE:
         total_batches = len(loader)
         # with tqdm(total=len(loader), position=0, leave=True) as pbar:
         for i, batch in enumerate(loader):
-            self._print_batch_progress(group, i, total_batches)
+            # self._print_batch_progress(group, i, total_batches)
             # if group in ['train']:
             data, names, labels, _, old_labels, domain, to_rec, not_to_rec, pos_batch_sample, neg_batch_sample = batch
             data = data.to(self.args.device).float()
@@ -3410,7 +3497,7 @@ class TrainAE:
             dom_acc = (dom_pred_t == dom_true_t).float().mean().item() if dom_true_t.numel() > 0 else 0.0
             traces[group]['acc'] += [batch_acc]
             traces[group]['dom_acc'] += [dom_acc]
-            traces[group]['closs'] += [0]
+            traces[group]['closs'] += [matching_negative_log_likelihood(proba, label_np, classes=np.arange(self.n_cats))]
             traces[group]['dloss'] += [dloss.item()]
             lists[group]['preds'] += [proba]
             lists[group]['inputs'] += [data.detach().cpu()]
@@ -3418,7 +3505,7 @@ class TrainAE:
 
         try:
             _, mcc_val = _acc_mcc_from_confmat_gpu(cls_confmat)
-            traces[group]['mcc'] += [np.round(mcc_val, 3)]
+            traces[group]['mcc'] += [float(mcc_val)]
         except:
             pass
         # Add other metrics here
@@ -3492,7 +3579,7 @@ class TrainAE:
             valid_cats = _safe_concat(lists['valid']['cats']) if lists['valid']['cats'] else None
             
             best_k, best_mcc = 1, -1
-            max_k = min(11, train_encs.shape[0] + 1)  # k from 1 to 10, or max available samples
+            max_k = min(20, train_encs.shape[0])  # inclusive k range 1..20
             
             # Try with class prototypes if available
             use_prototypes = self.args.prototypes_to_use in ['combined', 'class'] and self.class_prototypes.get('train')
@@ -3522,7 +3609,7 @@ class TrainAE:
                 best_k, best_mcc, mcc_per_k = evaluate_knn_with_k_search(
                     train_encs_aug, train_cats_aug,
                     valid_encs, valid_cats,
-                    min_k=1,
+                    min_k=5,
                     max_k=max_k
                 )
                 classifier_fit_s += time.perf_counter() - fit_start
@@ -3530,6 +3617,26 @@ class TrainAE:
                 #best_mcc = best_k_result['best_mcc']
                 
                 self.params['n_neighbors'] = best_k
+                # Score this same epoch with its selected validation k.
+                current_knn = fit_knn_classifier(train_encs_aug, train_cats_aug,
+                    n_neighbors=best_k, metric='minkowski')
+                current_proba = current_knn.predict_proba(valid_encs)
+                sizes = [len(part) for part in lists[group]['preds']]
+                assert sum(sizes) == len(current_proba)
+                bounds = np.cumsum([0] + sizes)
+                lists[group]['preds'] = [current_proba[bounds[i]:bounds[i+1]]
+                    for i in range(len(sizes))]
+                current_predictions = current_knn.predict(valid_encs)
+                current_accuracy = float(np.mean(current_predictions == valid_cats))
+                if traces[group]['mcc']:
+                    traces[group]['mcc'][-1] = float(best_mcc)
+                traces[group]['acc'] = [current_accuracy] * len(traces[group]['acc'])
+                if traces[group]['closs']:
+                    current_ce = matching_negative_log_likelihood(
+                        current_proba, valid_cats, classes=np.arange(self.n_cats))
+                    traces[group]['closs'] = [current_ce] * len(traces[group]['closs'])
+                print(f'Validated k search this epoch: k={best_k}, '
+                      f'valid_mcc={best_mcc:.4f}, valid_acc={current_accuracy:.4f}',flush=True)
                 print(f"Auto-selected k={best_k} with validation MCC={best_mcc:.4f}")
             else:
                 print("Auto-select k skipped due to lack of validation encodings or training encodings.")
@@ -3571,7 +3678,7 @@ class TrainAE:
         total_batches = len(loader)
         # with tqdm(total=len(loader), position=0, leave=True) as pbar:
         for i, batch in enumerate(loader):
-            self._print_batch_progress(group, i, total_batches)
+            # self._print_batch_progress(group, i, total_batches)
             # if group in ['train']:
             data, names, labels, _, old_labels, domain, to_rec, not_to_rec, pos_batch_sample, neg_batch_sample = batch
             data = data.to(self.args.device).float()
@@ -3621,7 +3728,7 @@ class TrainAE:
             traces[group]['dom_acc'] += [np.mean([0 if pred != dom else 1 for pred, dom in
                                                 zip(dpreds_np.argmax(1),
                                                     _tensor_to_numpy(domains.argmax(1)))])]
-            traces[group]['closs'] += [0]
+            traces[group]['closs'] += [matching_negative_log_likelihood(proba, label_np, classes=np.arange(self.n_cats))]
             traces[group]['dloss'] += [dloss.item()]
             lists[group]['preds'] += [proba]
             lists[group]['inputs'] += [data.detach().cpu()]
@@ -4393,12 +4500,12 @@ class TrainAE:
         self._apply_calibration_split(data_getter)
         self._validate_split_class_counts('calibration split')
         self.make_samples_weights()
-        self.set_arcloss()
 
         # Initialize model
         self.model = Net(self.args.device, self.n_cats, self.n_batches,
                     model_name=self.args.model_name, is_stn=self.args.is_stn,
-                    n_subcenters=self.n_batches)
+                    n_subcenters=self.n_batches, embedding_version=getattr(self.args, 'embedding_version', 'legacy'))
+        self.set_arcloss()
         if self.run_explainability:
             if self.args.classif_loss in ['ce', 'hinge']:
                 self.shap_model = Net_deep_shap(self.args.device, self.n_cats, self.n_batches,
@@ -4450,14 +4557,21 @@ if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser()
+    parser.add_argument('--evaluation_protocol', default='patient_inductive_v2', choices=['patient_inductive_v2', 'patient_inductive_v3_cv4x5_binary', 'patient_inductive_v3_cv4x5_4classes'])
+    parser.add_argument('--base_resize_size', type=int, default=0)
+    parser.add_argument('--embedding_version', default='penultimate_v2', choices=['penultimate_v2'])
+    parser.add_argument('--support_final_epochs', type=int, default=0)
+    parser.add_argument('--support_triplet_mode', choices=['support_only','support_anchor','support_any'], default='support_only')
+    parser.add_argument('--matching_temperature', type=float, default=0.1)
+    parser.add_argument('--matching_metric', choices=['cosine','euclidean'], default='cosine')
+    parser.add_argument('--fixed_hparams', default='', help='JSON file of fixed hyperparameters for matched ablation')
     parser.add_argument('--random_recs', type=int, default=0)
     parser.add_argument('--early_stop', type=int, default=20)
-    parser.add_argument('--n_epochs', type=int, default=100)
+    parser.add_argument('--n_epochs', type=int, default=5, help='Training epochs per Optuna trial')
     parser.add_argument('--n_trials', type=int, default=10)
     parser.add_argument('--optuna_pruner', type=str, default='median', choices=['median', 'none'],
                         help='Optuna pruner strategy: median (default) or none (disable pruning)')
     parser.add_argument('--device', type=str, default='cuda:0')
-    parser.add_argument('--n_repeats', type=int, default=1)
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--groupkfold', type=int, default=0)
     parser.add_argument('--model_name', type=str, default='resnet18')
@@ -4481,7 +4595,7 @@ if __name__ == "__main__":
     parser.add_argument('--prototype_strategy', type=str, default='mean', choices=['mean', 'kmeans', 'gmm'], help='TRAINING: How to aggregate/learn prototypes during training (mean/kmeans/gmm). Determines shape of prototype set.')
     parser.add_argument('--prototype_components', type=int, default=1, help='Components/centroids per class for prototype aggregation (used with kmeans/gmm during training)')
     parser.add_argument('--prototype_kind', type=str, default='distance', choices=['distance', 'kde', 'distance_weighted'], help='VALIDATION: How to classify using learned prototypes at test time (distance/kde/distance_weighted)')
-    parser.add_argument('--siamese_inference', type=str, default='linearsvc', choices=['knn', 'mlp_head', 'linearsvc', 'logisticregression', 'prototype'], help='Siamese inference classifier over embeddings: knn, mlp_head, linearsvc, or logisticregression')
+    parser.add_argument('--siamese_inference', type=str, default='knn', choices=['knn', 'mlp_head', 'linearsvc', 'logisticregression', 'prototype', 'matching_networks', 'matching_attention'], help='Siamese inference classifier over embeddings: knn, mlp_head, linearsvc, or logisticregression')
     parser.add_argument('--kde_kernel', type=str, default='gaussian', choices=['gaussian', 'exponential', 'linear', 'tophat'], help='KDE kernel type')
     parser.add_argument('--kde_bandwidth', type=str, default='scott', help='KDE bandwidth: scott, silverman, or float value')
     parser.add_argument('--n_positives', type=int, default=None, help='Number of positive samples per anchor - if None, will optimize (only for triplet-based losses)')
@@ -4499,11 +4613,14 @@ if __name__ == "__main__":
     parser.add_argument('--new_size', type=int, default=64, help='New size for images')
     parser.add_argument('--normalize', type=str, default='yes', choices=['yes', 'no', 'per_image', 'imagenet', 'None'], help='Image normalization: yes/imagenet uses torchvision Normalize, per_image uses legacy per-image normalization, no disables normalization, None optimizes')
     parser.add_argument('--n_aug', type=int, default=1, help='Number of augmentations per image (1=original only)')
-    parser.add_argument('--auto_select_k', type=int, default=1, help='Automatically select best k (1-10) each epoch based on validation MCC')
+    parser.add_argument('--auto_select_k', type=int, default=1, help='Automatically select best k (1-20) each epoch based on validation MCC')
     parser.add_argument('--save_repro_artifacts', type=int, default=1, help='Save manifests + sanity samples for reproducibility')
     parser.add_argument('--run_tag', type=str, default='prod', help='Tag to identify run type in logs/MLOps (e.g., TEST_SMOKE)')
     parser.add_argument('--trial_index', type=int, default=0, help='Current trial index when launched by an external scheduler')
     parser.add_argument('--reset_opt_state', type=int, default=0, help='Reset Bayesian optimization state and start from scratch (0/1)')
+    parser.add_argument('--repeat_manifest', type=str, default=None, help='CSV containing repeated holdout rows for one fraction')
+    parser.add_argument('--repeat_label', type=str, default=None, help='scenario_label to evaluate from --repeat_manifest')
+    parser.add_argument('--n_repeats', type=int, default=5, help='Number of repeated holdouts evaluated by one Optuna trial')
     parser.add_argument('--force_retrain', type=int, default=0, help='Force fresh training from best parameters in resume final-pass, skipping checkpoint reuse (0/1)')
     parser.add_argument('--log_tracking', type=int, default=0, help='Enable legacy Tracking logging (0/1)')
     parser.add_argument('--log_dvclive', type=int, default=1, help='Enable DVCLive logging (0/1)')
@@ -4649,6 +4766,62 @@ if __name__ == "__main__":
         with open(trial_runtime_path, 'a') as f:
             f.write(','.join(_csv_escape(x) for x in row) + '\\n')
 
+    def _append_repeat_progress_event(
+        trial_idx, event, status, repeat_index=None, repeat_seed=None,
+        repeat_score=None, repeat_scores=None, params=None, run_dir=None
+    ):
+        """Persist repeat-level progress before the whole Optuna trial ends."""
+        progress_root = os.path.join('logs', 'progresses', str(getattr(args, 'task', 'unknown')))
+        csv_dir = os.path.join(progress_root, "csv")
+        os.makedirs(csv_dir, exist_ok=True)
+        progress_path = os.path.join(
+            csv_dir,
+            f"{getattr(args, 'run_tag', 'RUN')}_{getattr(args, 'task', 'unknown')}_repeat_progress.csv"
+        )
+        header = (
+            'timestamp,exp_id,run_tag,task,trial_index,total_trials,event,status,'
+            'repeat_index,repeat_seed,repeat_score,completed_mean,completed_scores,'
+            'hparams,run_dir\n'
+        )
+        if not os.path.exists(progress_path):
+            with open(progress_path, 'w') as f:
+                f.write(header)
+        scores = list(repeat_scores or [])
+        mean = float(np.mean(scores)) if scores else ''
+        row = [
+            datetime.now().isoformat(timespec='seconds'),
+            getattr(args, 'exp_id', ''),
+            getattr(args, 'run_tag', ''),
+            getattr(args, 'task', ''),
+            int(trial_idx),
+            int(total_trials),
+            event,
+            status,
+            '' if repeat_index is None else int(repeat_index),
+            '' if repeat_seed is None else int(repeat_seed),
+            '' if repeat_score is None else float(repeat_score),
+            mean,
+            json.dumps(scores),
+            json.dumps(params or {}, sort_keys=True, default=str),
+            run_dir or getattr(train, 'complete_log_path', ''),
+        ]
+        with open(progress_path, 'a') as f:
+            f.write(','.join(_csv_escape(x) for x in row) + '\n')
+        if event == 'repeat_completed':
+            repeat_total = int(getattr(args, 'n_repeats', len(scores) or 1))
+            print(
+                f"[RepeatProgress] Trial {int(trial_idx)}/{int(total_trials)} | "
+                f"repeat {int(repeat_index)}/{repeat_total} | seed={int(repeat_seed)} | "
+                f"score={float(repeat_score):.4f} | cumulative_mean={float(mean):.4f}",
+                flush=True,
+            )
+        elif event == 'trial_aggregate':
+            print(
+                f"[RepeatAggregate] Trial {int(trial_idx)}/{int(total_trials)} | "
+                f"repeats={len(scores)} | mean={float(mean):.4f} | scores={scores}",
+                flush=True,
+            )
+
     def _finalize_trial_metadata(train_obj, trial_idx, status, error_message=None):
         """Force terminal metadata for each Ax trial, even if training flow exits unexpectedly."""
         trial_dir = getattr(train_obj, 'complete_log_path', None)
@@ -4711,6 +4884,8 @@ if __name__ == "__main__":
             json.dump(payload, f, indent=2)
 
     def safe_eval(trial):
+        if args.fixed_hparams:
+            trial = FixedHyperparameters(trial, args.fixed_hparams)
         trial_counter['counter'] += 1
         trial_idx = trial_counter['counter']
         start_time = datetime.now().isoformat(timespec='seconds')
@@ -4721,7 +4896,7 @@ if __name__ == "__main__":
         params = {}
         params['lr'] = trial.suggest_float("lr", 1e-6, 1e-3, log=True)
         params['wd'] = trial.suggest_float("wd", 1e-8, 1e-2, log=True)
-        params['smoothing'] = trial.suggest_float("smoothing", 0.0, 0.2)
+        params['smoothing'] = trial.suggest_float("smoothing", 1e-3, 0.2)
         
         if optimize_params.get('dloss'):
             params['dloss'] = trial.suggest_categorical("dloss", ['no', 'inverseTriplet'])
@@ -4737,11 +4912,11 @@ if __name__ == "__main__":
         if optimize_params.get('n_positives') and classif_loss_val in triplet_losses:
             params['n_positives'] = trial.suggest_categorical("n_positives", [1])
         if optimize_params.get('n_negatives') and classif_loss_val in triplet_losses:
-            params['n_negatives'] = trial.suggest_categorical("n_negatives", [1, 5])
+            params['n_negatives'] = trial.suggest_categorical("n_negatives", [1])
         if optimize_params.get('fgsm'):
             params['fgsm'] = trial.suggest_categorical("fgsm", [0, 1])
         if optimize_params.get('normalize'):
-            params['normalize'] = trial.suggest_categorical("normalize", ['yes', 'no', 'per_image'])
+            params['normalize'] = trial.suggest_categorical("normalize", ['yes', 'no'])
             
         proto_to_use = params.get('prototypes_to_use', getattr(args, 'prototypes_to_use', ''))
         if proto_to_use != 'no':
@@ -4765,7 +4940,7 @@ if __name__ == "__main__":
         if fgsm_val:
             params['epsilon'] = trial.suggest_float("epsilon", 1e-4, 5e-1, log=True)
             
-        if not args.auto_select_k and (classif_loss_val not in ['ce', 'hinge'] or dloss_val in ['inverse_softmax_contrastive', 'inverseTriplet']):
+        if args.siamese_inference == 'knn' and not args.auto_select_k and (classif_loss_val not in ['ce', 'hinge'] or dloss_val in ['inverse_softmax_contrastive', 'inverseTriplet']):
             params['n_neighbors'] = trial.suggest_int("n_neighbors", 1, 10, log=True)
             
         params['n_aug'] = trial.suggest_int("n_aug", 1, 5)
@@ -4788,23 +4963,81 @@ if __name__ == "__main__":
         
         try:
             import traceback
-            train.args.trial_index = int(trial_idx)
-            train.trial = trial  # Pass trial to train so it can report intermediate values for pruning
-            score = train.train(params)
+            repeat_manifest = getattr(args, 'repeat_manifest', None)
+            repeat_scores = []
+            trial_train = train
+            if repeat_manifest:
+                repeat_rows = pd.read_csv(repeat_manifest, dtype={'scenario_label': str})
+                repeat_rows = repeat_rows[repeat_rows['scenario_label'].eq(str(getattr(args, 'repeat_label', '')))]
+                repeat_rows = repeat_rows.sort_values('cv_run')
+                expected_repeats = int(getattr(args, 'n_repeats', 5))
+                if len(repeat_rows) != expected_repeats:
+                    raise ValueError(f"Expected {expected_repeats} repeats for {args.repeat_label}, got {len(repeat_rows)}")
+                for _, repeat in repeat_rows.iterrows():
+                    repeat_args = argparse.Namespace(**vars(args))
+                    repeat_args.path = str(repeat['dataset_path'])
+                    repeat_args.n_calibration = int(repeat['inference_train'])
+                    repeat_args.seed = int(repeat['repeat_seed'])
+                    repeat_args.run_tag = (
+                        f"{args.run_tag.rsplit('_P', 1)[0]}"
+                        f"_R{int(repeat['cv_run'])}_CV1"
+                        f"_P{args.repeat_label}_S{int(repeat['repeat_seed'])}"
+                    )
+                    trial_train = TrainAE(
+                        repeat_args, repeat_args.path, load_tb=False, log_metrics=True,
+                        keep_models=True, log_inputs=False, log_plots=True, log_tb=False,
+                        log_tracking=bool(int(repeat_args.log_tracking)),
+                        log_comet=bool(int(repeat_args.log_comet)),
+                        log_mlflow=bool(int(repeat_args.log_mlflow)),
+                        log_dvclive=bool(int(repeat_args.log_dvclive)),
+                        groupkfold=repeat_args.groupkfold,
+                    )
+                    trial_train.args.trial_index = int(trial_idx)
+                    # The objective is the mean after all repeats. A single
+                    # repeat must not prune the shared Optuna trial.
+                    trial_train.trial = None
+                    repeat_score = float(trial_train.train(params))
+                    repeat_scores.append(repeat_score)
+                    _append_repeat_progress_event(
+                        trial_idx,
+                        event='repeat_completed',
+                        status='completed',
+                        repeat_index=int(repeat['cv_run']),
+                        repeat_seed=int(repeat['repeat_seed']),
+                        repeat_score=repeat_score,
+                        repeat_scores=repeat_scores,
+                        params=params,
+                        run_dir=getattr(trial_train, 'complete_log_path', ''),
+                    )
+                score = float(np.mean(repeat_scores))
+                _append_repeat_progress_event(
+                    trial_idx,
+                    event='trial_aggregate',
+                    status='completed',
+                    repeat_scores=repeat_scores,
+                    params=params,
+                    run_dir=getattr(trial_train, 'complete_log_path', ''),
+                )
+                trial.set_user_attr('repeat_valid_mcc', repeat_scores)
+            else:
+                train.args.trial_index = int(trial_idx)
+                train.trial = trial  # Pass trial to train so it can report intermediate values for pruning
+                score = train.train(params)
+                trial_train = train
             end_time = datetime.now().isoformat(timespec='seconds')
-            _finalize_trial_metadata(train, trial_idx, status='completed', error_message=None)
-            trial.set_user_attr("complete_log_path", train.complete_log_path)
+            _finalize_trial_metadata(trial_train, trial_idx, status='completed', error_message=None)
+            trial.set_user_attr("complete_log_path", trial_train.complete_log_path)
             _append_trial_runtime_event(trial_idx, event='completed', status='completed', score=score)
             
             row = {
                 'trial_index': int(trial_idx),
                 'status': 'completed',
                 'score': float(score),
-                'mcc': float(getattr(train, 'best_mcc', score)),
-                'acc': float(getattr(train, 'best_acc', 0.0)),
+                'mcc': float(getattr(trial_train, 'best_mcc', score)),
+                'acc': float(getattr(trial_train, 'best_acc', 0.0)),
             }
             # Spread all batch metrics into the row for easy CSV/Optuna analysis
-            batch_metrics = getattr(train, 'batch_metrics', {})
+            batch_metrics = getattr(trial_train, 'batch_metrics', {})
             if isinstance(batch_metrics, dict):
                 for k, v in batch_metrics.items():
                     try:
@@ -4814,8 +5047,8 @@ if __name__ == "__main__":
             row.update({
                 'params': params,
                 'cache_key': _params_cache_key(params),
-                'complete_log_path': train.complete_log_path,
-                'foldername': train.foldername,
+                'complete_log_path': trial_train.complete_log_path,
+                'foldername': trial_train.foldername,
                 'start_time': start_time,
                 'end_time': end_time
             })
@@ -4843,7 +5076,15 @@ if __name__ == "__main__":
 
     db_dir = os.path.join(progress_root, "tmp", "db")
     os.makedirs(db_dir, exist_ok=True)
-    db_path = os.path.join(db_dir, f"{getattr(args, 'run_tag', 'RUN')}_{getattr(args, 'task', 'unknown')}_{getattr(args, 'exp_id', 'exp')}_optuna_{getattr(args, 'model_name', 'model')}.db")
+    db_identity = (
+        f"{getattr(args, 'run_tag', 'RUN')}|{getattr(args, 'task', 'unknown')}|"
+        f"{getattr(args, 'exp_id', 'exp')}|{getattr(args, 'model_name', 'model')}"
+    )
+    db_digest = hashlib.sha256(db_identity.encode("utf-8")).hexdigest()[:20]
+    db_path = os.path.join(
+        db_dir,
+        f"optuna_{getattr(args, 'model_name', 'model')}_{db_digest}.db",
+    )
     storage_name = f"sqlite:///{db_path}"
 
     if getattr(args, 'reset_opt_state', 0) and os.path.exists(db_path):
@@ -5254,10 +5495,17 @@ if __name__ == "__main__":
     print("Evaluating best checkpoint with train loop snapshot + train/valid/test predictions...")
     best_lists = {}
     with torch.no_grad():
-        # Keep one loop snapshot for training dynamics, then compute inference probabilities via predict().
+        # Keep one loop snapshot for training dynamics, then rebuild the full ordered
+        # reference bank used by embedding-space heads. The loop snapshot can append
+        # augmented training labels, which must not feed Matching Networks support.
         _, _, _ = train.loop('train', None, train.params['gamma'], loaders['train'], lists, traces)
+        train._embedding_classifier_cache = {}
+        train._refresh_reference_bank(loaders['reference'], lists)
+        empty, _ = get_empty_traces()
+        lists['train'] = empty['train']
         for group in ["train", "valid", "test"]:
-            _, best_lists[group], traces, _ = train.predict(group, loaders[group], lists, traces)
+            evaluation_loader = loaders['reference'] if group == 'train' else loaders[group]
+            _, best_lists[group], traces, _ = train.predict(group, evaluation_loader, lists, traces)
         
     best_lists = {**best_lists['train'], **best_lists['valid'], **best_lists['test']}
     if train.log_comet:

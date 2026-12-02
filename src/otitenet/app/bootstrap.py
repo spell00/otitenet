@@ -158,9 +158,15 @@ def load_production_model(_cursor):
 
     task = st.session_state.get("production_task", "notNormal")
     now = time.monotonic()
+    cached_task = st.session_state.get("production_model_cache_task")
+    cached_at = float(st.session_state.get("production_model_cache_ts", 0.0) or 0.0)
+    # Production selection changes explicitly reset cache_ts to 0. Reuse the
+    # cached row indefinitely between those writes instead of hitting MySQL on
+    # ordinary Streamlit reruns every 30 seconds.
+    if cached_task == task and cached_at > 0.0:
+        return st.session_state.get("production_model")
     model_info = get_production_model(_cursor, task=task)
-    if model_info:
-        st.session_state["production_model"] = model_info
-        st.session_state["production_model_cache_task"] = task
-        st.session_state["production_model_cache_ts"] = now
+    st.session_state["production_model"] = model_info
+    st.session_state["production_model_cache_task"] = task
+    st.session_state["production_model_cache_ts"] = now
     return model_info

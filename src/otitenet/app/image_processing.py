@@ -34,8 +34,9 @@ def infer_base_resize_size(dataset_path, default: int = BASE_RESIZE_SIZE) -> int
 
 def _resize_for_model(img: Image.Image, size: int, base_size: int = BASE_RESIZE_SIZE) -> Image.Image:
     img = img.convert("RGB")
-    base_size = int(base_size or BASE_RESIZE_SIZE)
-    img = img.resize((base_size, base_size))
+    base_size = int(base_size) if base_size is not None else BASE_RESIZE_SIZE
+    if base_size > 0:
+        img = img.resize((base_size, base_size))
     size = int(size)
     if size != -1:
         img = img.resize((size, size))
@@ -77,8 +78,8 @@ def _array_stats(array: np.ndarray) -> dict:
 def preprocessing_trace(img: Image.Image, size: int, normalize="yes", base_size: int = BASE_RESIZE_SIZE) -> dict:
     """Return visual preprocessing stages and numeric tensor stats for debugging."""
     raw = img.convert("RGB")
-    base_size = int(base_size or BASE_RESIZE_SIZE)
-    down = raw.resize((base_size, base_size))
+    base_size = int(base_size) if base_size is not None else BASE_RESIZE_SIZE
+    down = raw.resize((base_size, base_size)) if base_size > 0 else raw.copy()
     if int(size) == -1:
         final = down
     else:

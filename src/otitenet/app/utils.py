@@ -45,7 +45,8 @@ def normalize_model_order_metric(metric=None) -> str:
 
 
 def get_model_order_metric() -> str:
-    return normalize_model_order_metric(st.session_state.get("best_model_order_metric"))
+    metric = normalize_model_order_metric(st.session_state.get("best_model_order_metric"))
+    return metric if metric.startswith("valid_") else "valid_mcc"
 
 
 def metric_value_from_mapping(mapping, metric=None, default=np.nan):
@@ -114,6 +115,8 @@ def sort_dataframe_by_model_metric(df, metric=None) -> pd.DataFrame:
     if df is None or df.empty:
         return df
     metric = normalize_model_order_metric(metric or get_model_order_metric())
+    if not metric.startswith("valid_"):
+        metric = "valid_mcc"  # test metrics are reporting-only, never model selection
     out = df.copy()
     out["_model_order_score"] = out.apply(
         lambda row: metric_value_from_mapping(row, metric=metric, default=float("-inf")),
@@ -338,6 +341,7 @@ def extract_params_from_log_path(log_path: str):
     params = {}
     if not log_path:
         return params
+    log_path = _non_missing_text(log_path)
     parts = log_path.strip("/").split("/")
     try:
         base_idx = parts.index("best_models")
@@ -495,6 +499,9 @@ def attach_task_column(models_df: pd.DataFrame, default=None) -> pd.DataFrame:
 
 
 INFERENCE_TRAIN_SAMPLES_COLUMN = "Inference Train Samples"
+SUPPORT_COLUMN = "Support"
+REPEAT_COLUMN = "Repeat"
+FOLD_COLUMN = "Fold"
 
 
 def _clean_dataset_path_value(value) -> str:
@@ -588,6 +595,91 @@ def inference_train_sample_count_from_row(row) :
     return pd.NA
 
 
+def _model_row_provenance_text(row) -> str:
+    getter = row.get if hasattr(row, "get") else lambda _key, _default=None: _default
+    values = []
+    for key in (
+        "Dataset", "Artifact Dataset", "Combo Dataset", "Path", "path",
+        "exp ID", "exp_id", "run_tag", "Log Path", "Artifact Log Path",
+        "Best Model Dir", "Source Run Path",
+    ):
+        value = _clean_dataset_path_value(getter(key))
+        if value:
+            values.append(value)
+    return " ".join(values)
+
+
+def support_fraction_from_model_row(row):
+    """Return the new-data support proportion encoded by a scenario artifact."""
+    text = _model_row_provenance_text(row)
+    match = re.search(r"(?:^|[_/])train(?P<fraction>0(?:p\d+)?)(?:_seed|[_/]|$)", text, re.I)
+    if not match:
+        match = re.search(r"(?:^|_)P(?P<fraction>0(?:p\d+)?)(?:_S\d+|_|$)", text, re.I)
+    if not match:
+        return pd.NA
+    token = match.group("fraction").lower()
+    try:
+        return float(token.replace("p", "."))
+    except ValueError:
+        return pd.NA
+
+
+def support_label_from_model_row(row) -> str:
+    """Format a scenario's support fraction as a human-readable percentage."""
+    fraction = support_fraction_from_model_row(row)
+    try:
+        if pd.isna(fraction):
+            return ""
+    except Exception:
+        return ""
+    percent = float(fraction) * 100.0
+    return f"{percent:g}%"
+
+
+def repeat_from_model_row(row):
+    """Return the repeated-holdout/CV repetition encoded by an artifact."""
+    getter = row.get if hasattr(row, "get") else lambda _key, _default=None: _default
+    existing = getter(REPEAT_COLUMN)
+    try:
+        if existing is not None and not pd.isna(existing):
+            return int(float(existing))
+    except Exception:
+        pass
+    text = _model_row_provenance_text(row)
+    match = re.search(r"(?:^|_)R(?P<repeat>\d+)_CV\d+", text, re.I)
+    if not match:
+        match = re.search(r"(?:^|[_/])r(?P<repeat>\d+)_(?:holdout|cv)\d+", text, re.I)
+    return int(match.group("repeat")) if match else pd.NA
+
+
+def fold_from_model_row(row):
+    """Return the CV/holdout fold encoded by an artifact."""
+    getter = row.get if hasattr(row, "get") else lambda _key, _default=None: _default
+    for key in (FOLD_COLUMN, "fold_in_repeat", "cv_fold", "CV Fold"):
+        existing = getter(key)
+        try:
+            if existing is not None and not pd.isna(existing):
+                return int(float(existing))
+        except Exception:
+            continue
+    text = _model_row_provenance_text(row)
+    match = re.search(r"(?:^|_)R\d+_CV(?P<fold>\d+)", text, re.I)
+    if not match:
+        match = re.search(r"(?:^|[_/])r\d+_(?:holdout|cv)(?P<fold>\d+)", text, re.I)
+    return int(match.group("fold")) if match else pd.NA
+
+
+def attach_support_columns(df: pd.DataFrame) -> pd.DataFrame:
+    """Expose task-level support and repeat provenance for model tables."""
+    if df is None or df.empty:
+        return df
+    out = df.copy()
+    out[SUPPORT_COLUMN] = out.apply(support_label_from_model_row, axis=1)
+    out[REPEAT_COLUMN] = out.apply(repeat_from_model_row, axis=1)
+    out[FOLD_COLUMN] = out.apply(fold_from_model_row, axis=1)
+    return out
+
+
 def attach_inference_train_sample_count(df: pd.DataFrame) -> pd.DataFrame:
     """Add inference training counts and correct fraction-experiment calibration metadata.
 
@@ -599,6 +691,7 @@ def attach_inference_train_sample_count(df: pd.DataFrame) -> pd.DataFrame:
         return df
     out = df.copy()
     out[INFERENCE_TRAIN_SAMPLES_COLUMN] = out.apply(inference_train_sample_count_from_row, axis=1)
+    out = attach_support_columns(out)
 
     def _is_fraction_experiment(row) -> bool:
         values = [
@@ -714,7 +807,7 @@ def _get_done_manifest_config_keys(task: str):
         return cache[task_name]
 
     manifest_path = _resolve_manifest_path(task_name)
-    if not os.path.exists(manifest_path):
+    if not manifest_path or not os.path.exists(manifest_path):
         cache[task_name] = None
         return None
 
@@ -2063,27 +2156,54 @@ _BASELINE_DISPLAY_NAMES = {
 }
 
 
+def split_embedding_view_config(best_config) -> tuple[str, str]:
+    """Split ``l2::baseline_logreg`` while preserving legacy raw configs."""
+    config = "" if best_config is None else str(best_config).strip()
+    if "::" in config:
+        view, base = config.split("::", 1)
+        if view in {"raw", "l2"}:
+            return view, base
+    return "raw", config
+
+
+def apply_embedding_view(values, view: str = "raw"):
+    """Apply the same embedding geometry at head training and inference."""
+    arr = np.asarray(values)
+    if str(view or "raw").lower() == "raw":
+        return arr
+    if str(view).lower() != "l2":
+        raise ValueError(f"Unknown embedding view: {view}")
+    arr = np.asarray(arr, dtype=np.float32)
+    one_dimensional = arr.ndim == 1
+    matrix = arr.reshape(1, -1) if one_dimensional else arr
+    norms = np.linalg.norm(matrix, ord=2, axis=1, keepdims=True)
+    normalized = matrix / np.maximum(norms, np.finfo(np.float32).eps)
+    return normalized.reshape(-1) if one_dimensional else normalized
+
+
 def format_classifier_config(best_config) -> str:
     """Human-readable label for a learned-embedding classifier config."""
     if best_config is None:
         return "—"
-    best_k_str = str(best_config).strip()
+    embedding_view, best_k_str = split_embedding_view_config(best_config)
     if not best_k_str:
         return "—"
     if best_k_str.startswith('protot_'):
         parts = best_k_str.split('_')
         strategy = parts[1] if len(parts) > 1 else 'unknown'
         n_comp = parts[2] if len(parts) > 2 else '?'
-        return f"Prototype: {strategy.upper()} (n_comp={n_comp})"
+        label = f"Prototype: {strategy.upper()} (n_comp={n_comp})"
+        return f"{label} [{embedding_view}]"
     if best_k_str.startswith('baseline_'):
         baseline_name = best_k_str.replace('baseline_', '')
-        return _BASELINE_DISPLAY_NAMES.get(baseline_name, baseline_name.replace('_', ' ').title())
+        label = _BASELINE_DISPLAY_NAMES.get(baseline_name, baseline_name.replace('_', ' ').title())
+        return f"{label} [{embedding_view}]"
     if best_k_str.startswith('kde'):
         return f"KDE ({best_k_str})"
     try:
         k_val = int(float(best_k_str))
         if k_val >= 1:
-            return f"KNN (k={k_val})"
+            return f"KNN (k={k_val}) [{embedding_view}]"
         return best_k_str
     except ValueError:
         return best_k_str
@@ -2286,7 +2406,7 @@ def best_cached_head_metrics_for_model_row(row_dict: dict, base_args=None) -> di
         return None
 
     config = best.get("config") or best.get("Config")
-    return {
+    metrics = {
         "Config": config,
         "Head Config": config,
         "Head": best.get("label") or best.get("Head") or format_classifier_config(config),
@@ -2302,13 +2422,19 @@ def best_cached_head_metrics_for_model_row(row_dict: dict, base_args=None) -> di
         "Test AUC": best.get("test_auc", best.get("Test AUC")),
         "All AUC": best.get("all_auc", best.get("All AUC")),
     }
+    # Keep per-class metrics and confusion matrices with the winning head so
+    # downstream summaries can report sensitivity/specificity for that exact
+    # MCC-selected classifier.
+    metrics.update(_classification_head_extra_metrics(best))
+    return metrics
 
 
 def parse_classifier_config(best_config) -> dict:
     """Return structured metadata for a learned-embedding classifier config."""
-    config = "" if best_config is None else str(best_config).strip()
+    full_config = "" if best_config is None else str(best_config).strip()
+    embedding_view, config = split_embedding_view_config(full_config)
     if not config or config in {"None", "nan", "—"}:
-        return {"config": config, "family": "unknown"}
+        return {"config": full_config, "base_config": config, "embedding_view": embedding_view, "family": "unknown"}
 
     if config.startswith("protot_"):
         parts = config.split("_")
@@ -2318,7 +2444,9 @@ def parse_classifier_config(best_config) -> dict:
         except Exception:
             components = 1
         return {
-            "config": config,
+            "config": full_config,
+            "base_config": config,
+            "embedding_view": embedding_view,
             "family": "prototype",
             "strategy": strategy,
             "components": max(1, components),
@@ -2326,25 +2454,27 @@ def parse_classifier_config(best_config) -> dict:
 
     if config.startswith("baseline_"):
         return {
-            "config": config,
+            "config": full_config,
+            "base_config": config,
+            "embedding_view": embedding_view,
             "family": "baseline",
             "name": config.replace("baseline_", "", 1),
         }
 
     if config.startswith("kde"):
-        return {"config": config, "family": "kde"}
+        return {"config": full_config, "base_config": config, "embedding_view": embedding_view, "family": "kde"}
 
     try:
         k_val = int(float(config))
         if k_val >= 1:
-            return {"config": str(k_val), "family": "knn", "k": k_val}
-        return {"config": config, "family": "unknown"}
+            return {"config": full_config, "base_config": str(k_val), "embedding_view": embedding_view, "family": "knn", "k": k_val}
+        return {"config": full_config, "base_config": config, "embedding_view": embedding_view, "family": "unknown"}
     except ValueError:
-        return {"config": config, "family": "unknown"}
+        return {"config": full_config, "base_config": config, "embedding_view": embedding_view, "family": "unknown"}
 
 
-def get_optimization_cache_file_path(_args) -> str:
-    """Path to knn_optimization_cache.pkl (same layout as Tab 1 Learned Embedding)."""
+def _canonical_optimization_cache_file_path(_args) -> str:
+    """Legacy parameter-derived cache path retained for read compatibility."""
     params = get_model_params_path(_args)
     parts = params.split('/')
     base_params = '/'.join(parts[:-3]) if len(parts) > 3 else params
@@ -2357,6 +2487,31 @@ def get_optimization_cache_file_path(_args) -> str:
     )
 
 
+def _artifact_optimization_cache_file_path(_args) -> str:
+    """Return a cache path scoped to one exact checkpoint directory."""
+    for attr in ("log_path", "source_run_log_path", "Source Run Path"):
+        value = getattr(_args, attr, None)
+        try:
+            if value is None or pd.isna(value):
+                continue
+        except Exception:
+            pass
+        path = str(value or "").strip()
+        if not path or path.lower() in {"none", "nan", "null", "—"}:
+            continue
+        if os.path.isfile(path) or path.lower().endswith((".pth", ".pt")):
+            path = os.path.dirname(path)
+        return os.path.join(path, "knn_optimization_cache.pkl")
+    return ""
+
+
+def get_optimization_cache_file_path(_args) -> str:
+    """Return the checkpoint-local learned-head cache path when provenance exists."""
+    return _artifact_optimization_cache_file_path(
+        _args
+    ) or _canonical_optimization_cache_file_path(_args)
+
+
 def _optimization_cache_file_paths(_args) -> list[str]:
     """Return split-aware and legacy optimization cache locations for an args namespace."""
     paths = [get_optimization_cache_file_path(_args)]
@@ -2367,6 +2522,11 @@ def _optimization_cache_file_paths(_args) -> list[str]:
     def add_path(path: str):
         if path and path not in paths:
             paths.append(path)
+
+    # Old releases shared parameter-derived caches across different source
+    # checkpoints. Read those only as a fallback; all new writes are scoped to
+    # the exact artifact directory above.
+    add_path(_canonical_optimization_cache_file_path(_args))
 
     # Older mirrored artifacts sometimes stored blank prototype aggregation as
     # `protoagg__1` while current args normalize the missing strategy to `mean`.
@@ -2383,7 +2543,7 @@ def _optimization_cache_file_paths(_args) -> list[str]:
         try:
             _args.split_config_in_path = False
             _args._split_config_in_path = False
-            legacy_path = get_optimization_cache_file_path(_args)
+            legacy_path = _canonical_optimization_cache_file_path(_args)
             add_path(legacy_path)
             legacy_protoagg = f"protoagg__{proto_comp}"
             current_protoagg = f"protoagg_{proto_strat}_{proto_comp}"
@@ -2460,7 +2620,12 @@ def _load_pickle_cache_file_cached(cache_path: str, mtime_ns: int, size: int):
 
 
 def _load_pickle_cache_file(cache_path: str):
-    stat = os.stat(cache_path)
+    if not cache_path:
+        return None
+    try:
+        stat = os.stat(cache_path)
+    except (OSError, TypeError, ValueError):
+        return None
     return _load_pickle_cache_file_cached(cache_path, stat.st_mtime_ns, stat.st_size)
 
 
@@ -2470,15 +2635,23 @@ def load_optimization_cache_dict(_args) -> dict:
     merged_cache = {}
     cache_dirs = []
     for cache_idx, cache_path in enumerate(_optimization_cache_file_paths(_args)):
-        cache_dir = os.path.dirname(cache_path)
+        if not cache_path:
+            continue
+        try:
+            cache_dir = os.path.dirname(cache_path)
+        except (TypeError, ValueError):
+            continue
         if cache_dir not in cache_dirs:
             cache_dirs.append(cache_dir)
         if not os.path.exists(cache_path):
             continue
         try:
+            loaded_cache = _load_pickle_cache_file(cache_path)
+            if not isinstance(loaded_cache, dict):
+                continue
             merged_cache = _merge_optimization_cache_entries(
                 merged_cache,
-                _load_pickle_cache_file(cache_path),
+                loaded_cache,
                 _args=_args,
                 replace_existing=(cache_idx == 0),
                 allow_no_split_fallback=(cache_idx > 0),
@@ -2765,13 +2938,43 @@ def enumerate_classification_heads(_args, include_all_n_aug: bool = False):
     or one entry per approach+n_aug when include_all_n_aug=True.
     Each item: {config, label, mcc, details}.
     """
+    from otitenet.app.services.repeat_recommendations import heads_for_repeats
+    if not getattr(_args, '_single_repeat_head_read', False):
+        import copy
+        def enumerate_one(member_args, all_aug):
+            member_args = copy.copy(member_args)
+            member_args._single_repeat_head_read = True
+            return enumerate_classification_heads(member_args, include_all_n_aug=all_aug)
+        repeated = heads_for_repeats(_args, enumerate_one, include_all_n_aug)
+        if repeated is not None:
+            return repeated
     cache = load_optimization_cache_dict(_args)
     if not cache:
         return []
 
     best_by_config = {}
 
-    for n_aug_val, result in cache.items():
+    cache_items = []
+    for n_aug_val, cached_result in cache.items():
+        if not isinstance(cached_result, dict):
+            continue
+        views = cached_result.get("embedding_views") or {}
+        if isinstance(views, dict) and views:
+            for view, view_result in views.items():
+                if not isinstance(view_result, dict):
+                    continue
+                merged = dict(cached_result)
+                merged.update(view_result)
+                merged["_embedding_view"] = str(view)
+                merged["_embedding_view_explicit"] = True
+                cache_items.append((n_aug_val, merged))
+        else:
+            legacy = dict(cached_result)
+            legacy["_embedding_view"] = "raw"
+            legacy["_embedding_view_explicit"] = False
+            cache_items.append((n_aug_val, legacy))
+
+    for n_aug_val, result in cache_items:
         if not isinstance(result, dict):
             continue
         try:
@@ -2779,6 +2982,8 @@ def enumerate_classification_heads(_args, include_all_n_aug: bool = False):
         except (TypeError, ValueError):
             n_aug = n_aug_val
         head_cache_version = result.get("head_cache_version")
+        embedding_view = str(result.get("_embedding_view", "raw"))
+        config_prefix = f"{embedding_view}::" if result.get("_embedding_view_explicit") else ""
         split_metrics = {
             "train_datasets": result.get("train_datasets"),
             "valid_dataset": result.get("valid_dataset"),
@@ -2797,12 +3002,12 @@ def enumerate_classification_heads(_args, include_all_n_aug: bool = False):
             else:
                 continue
             if mcc_val is not None:
-                config = str(int(k_val))
+                config = f"{config_prefix}{int(k_val)}"
                 _update_classification_head(
                     best_by_config,
                     config,
                     mcc_val,
-                    f"k={int(k_val)}, n_aug={n_aug}",
+                    f"view={embedding_view}, k={int(k_val)}, n_aug={n_aug}",
                     dedupe_key=f"{config}|n_aug={n_aug}" if include_all_n_aug else config,
                     n_aug=n_aug,
                     head_cache_version=head_cache_version,
@@ -2816,10 +3021,10 @@ def enumerate_classification_heads(_args, include_all_n_aug: bool = False):
             if not mcc_list:
                 _update_classification_head(
                     best_by_config,
-                    str(int(best_k_overall)),
+                    f"{config_prefix}{int(best_k_overall)}",
                     best_mcc_overall,
-                    f"k={int(best_k_overall)}, n_aug={n_aug}",
-                    dedupe_key=f"{int(best_k_overall)}|n_aug={n_aug}" if include_all_n_aug else str(int(best_k_overall)),
+                    f"view={embedding_view}, k={int(best_k_overall)}, n_aug={n_aug}",
+                    dedupe_key=(f"{config_prefix}{int(best_k_overall)}|n_aug={n_aug}" if include_all_n_aug else f"{config_prefix}{int(best_k_overall)}"),
                     n_aug=n_aug,
                     head_cache_version=head_cache_version,
                     **split_metrics,
@@ -2832,12 +3037,12 @@ def enumerate_classification_heads(_args, include_all_n_aug: bool = False):
             if mcc_val is None:
                 continue
             n_comp = strat_data.get("best_n_components", 1)
-            config = f"protot_{strategy}_{n_comp}"
+            config = f"{config_prefix}protot_{strategy}_{n_comp}"
             _update_classification_head(
                 best_by_config,
                 config,
                 mcc_val,
-                f"n_comp={n_comp}, n_aug={n_aug}",
+                f"view={embedding_view}, n_comp={n_comp}, n_aug={n_aug}",
                 dedupe_key=f"{config}|n_aug={n_aug}" if include_all_n_aug else config,
                 n_aug=n_aug,
                 head_cache_version=head_cache_version,
@@ -2857,12 +3062,12 @@ def enumerate_classification_heads(_args, include_all_n_aug: bool = False):
             mcc_val = b_data.get("mcc")
             if mcc_val is None:
                 continue
-            config = f"baseline_{baseline_name}"
+            config = f"{config_prefix}baseline_{baseline_name}"
             _update_classification_head(
                 best_by_config,
                 config,
                 mcc_val,
-                f"n_aug={n_aug}",
+                f"view={embedding_view}, n_aug={n_aug}",
                 dedupe_key=f"{config}|n_aug={n_aug}" if include_all_n_aug else config,
                 n_aug=n_aug,
                 head_cache_version=head_cache_version,
@@ -2876,6 +3081,7 @@ def enumerate_classification_heads(_args, include_all_n_aug: bool = False):
         head = {
             "config": cfg,
             "label": format_classifier_config(cfg),
+            "embedding_view": split_embedding_view_config(cfg)[0],
             "mcc": entry["mcc"],
             "valid_mcc": entry.get("valid_mcc", entry["mcc"]),
             "train_mcc": entry.get("train_mcc"),
@@ -2903,6 +3109,9 @@ def resolve_best_classifier_config(_args, use_optimized: bool = True):
     heads = enumerate_classification_heads(_args)
     if heads:
         return heads[0]["config"]
+    from otitenet.app.services.repeat_recommendations import repeat_members
+    if not repeat_members(_args).empty:
+        raise ValueError('No head has complete validation scores across all repeats')
     best_info = load_best_classifier_from_cache(_args)
     if best_info and best_info.get("best_config") is not None:
         return str(best_info["best_config"])

@@ -1,0 +1,17 @@
+{
+  "lr": 0.0002870318615736759,
+  "wd": 0.0001260860511233454,
+  "label_smoothing": 0.05,
+  "smoothing": 0.1,
+  "n_aug": 3,
+  "optimizer_type": "adam",
+  "model_name": "resnet18",
+  "classif_loss": "arcface",
+  "normalize": "yes",
+  "gamma": 0.011142878534203817,
+  "dist_fct": "euclidean",
+  "dmargin": 0.9927317720186498,
+  "margin": 1.0,
+  "epsilon": 0.04884105854248337,
+  "n_neighbors": 5
+}

@@ -4,6 +4,7 @@ import glob
 import json
 import os
 import pickle
+import re
 
 import numpy as np
 import pandas as pd
@@ -75,6 +76,105 @@ def _model_id_as_int(model_id):
         return int(text)
     except (TypeError, ValueError):
         return None
+
+
+def _repeat_number_from_model_row(row):
+    """Return the repeated-holdout repeat number encoded by a model row."""
+    row = dict(row or {})
+    for key in ("Repeat", "repeat", "repeat_id", "Repeat ID"):
+        value = row.get(key)
+        try:
+            repeat = int(float(value))
+        except (TypeError, ValueError):
+            continue
+        if repeat > 0:
+            return repeat
+    identity = " ".join(
+        str(row.get(key, "") or "")
+        for key in (
+            "Run Tag", "run_tag", "Artifact ID", "exp ID", "exp_id", "Log Path",
+            "Artifact Log Path", "Source Run Path", "Dataset", "Path",
+        )
+    )
+    match = re.search(r"(?:^|[_/])R(\d+)(?:[_/]|$)", identity, flags=re.IGNORECASE)
+    if match:
+        return int(match.group(1))
+    match = re.search(r"(?:^|[_/])r(\d+)_cv\d+(?:[_/]|$)", identity, flags=re.IGNORECASE)
+    return int(match.group(1)) if match else None
+
+
+def _row_group_value(row, keys):
+    row = dict(row or {})
+    for key in keys:
+        value = row.get(key)
+        text = str(value or "").strip()
+        if text and text.lower() not in {"none", "nan", "null", "—"}:
+            return text.casefold()
+    return ""
+
+
+def _repeat_ensemble_model_rows(model_df, selected_row, expected_repeats=5):
+    """Find exactly one loadable peer model for every repeat of a selected trial."""
+    if model_df is None or model_df.empty:
+        return pd.DataFrame(), list(range(1, expected_repeats + 1))
+    selected = dict(selected_row or {})
+    from otitenet.app.services.repeat_ensemble import ledger_repeat_rows
+    ledger_peers = ledger_repeat_rows(selected)
+    if not ledger_peers.empty:
+        expected = set(range(1, expected_repeats + 1))
+        found = set(ledger_peers['_ensemble_repeat'])
+        return ledger_peers[ledger_peers['_ensemble_repeat'].isin(expected)], sorted(expected - found)
+    identity_groups = (
+        ("Task", "task"),
+        ("Trial", "trial_index", "Optuna Trial"),
+        ("Support", "Scenario", "Fraction", "Calibration Fraction"),
+        ("Variant", "Architecture", "Model Name"),
+        ("exp ID", "exp_id", "Experiment"),
+    )
+    selected_values = [(_row_group_value(selected, keys), keys) for keys in identity_groups]
+    peers = []
+    for _, candidate in model_df.iterrows():
+        row = candidate.to_dict()
+        matches = True
+        for selected_value, keys in selected_values:
+            candidate_value = _row_group_value(row, keys)
+            if selected_value and candidate_value and selected_value != candidate_value:
+                matches = False
+                break
+        if matches and _has_loadable_model_artifact(row):
+            repeat = _repeat_number_from_model_row(row)
+            if repeat is not None:
+                row["_ensemble_repeat"] = repeat
+                peers.append(row)
+    if not peers:
+        return pd.DataFrame(), list(range(1, expected_repeats + 1))
+    peers_df = pd.DataFrame(peers)
+    peers_df = peers_df.sort_values("_ensemble_repeat").drop_duplicates("_ensemble_repeat", keep="first")
+    expected = set(range(1, expected_repeats + 1))
+    found = set(pd.to_numeric(peers_df["_ensemble_repeat"], errors="coerce").dropna().astype(int))
+    missing = sorted(expected.difference(found))
+    return peers_df[peers_df["_ensemble_repeat"].isin(expected)].copy(), missing
+
+
+def _mean_class_probabilities(score_dicts):
+    """Average class probabilities across models without discarding any model output."""
+    labels = sorted({str(label) for scores in score_dicts for label in (scores or {})})
+    if not labels or not score_dicts:
+        return {}
+    matrix = []
+    for scores in score_dicts:
+        row = []
+        for label in labels:
+            try:
+                row.append(float((scores or {}).get(label, 0.0)))
+            except (TypeError, ValueError):
+                row.append(0.0)
+        values = np.asarray(row, dtype=float)
+        values[~np.isfinite(values)] = 0.0
+        total = float(values.sum())
+        matrix.append(values / total if total > 0 else values)
+    means = np.mean(np.vstack(matrix), axis=0)
+    return {label: float(means[index]) for index, label in enumerate(labels)}
 
 
 def _numeric_model_ids(model_ids):
@@ -727,8 +827,9 @@ def render(ctx):
     if inference_images:
         st.success(f"Found {len(inference_images)} candidate images in {inference_dir}")
         st.caption(
-            "Leakage guard is active: inference uses `group=valid` and `group=test` samples only. "
-            "Training images are excluded; Valid, Test, and Valid + Test scores are reported separately."
+            "Filename split filtering is active: inference uses `group=valid` and `group=test` samples only. "
+            "Training filenames are excluded. This does not certify patient-level separation in legacy runs; "
+            "Valid + Test is descriptive, not an independent test score."
         )
 
         # Use the exact same ranked/deduped table and numbering as Quick Model Selection.
@@ -951,7 +1052,13 @@ def render(ctx):
             )
             inference_model_df["Best Head AUC"] = inference_model_df["Display Valid AUC"]
             inference_model_df["Valid AUC"] = inference_model_df["Display Valid AUC"]
-            inference_model_df = sort_dataframe_by_model_metric(inference_model_df).reset_index(drop=True)
+            from otitenet.app.services.repeat_recommendations import rank_models
+            inference_model_df = rank_models(inference_model_df)
+            if inference_model_df.empty:
+                st.info("No complete repeat configurations are available for inference yet.")
+                return
+            inference_model_df["Display Valid MCC"] = inference_model_df["Valid MCC"]
+            inference_model_df["Best Head MCC"] = inference_model_df["Valid MCC"]
             inference_model_df["#"] = np.arange(1, len(inference_model_df) + 1)
             model_number_map = {
                 row["_selection_key"]: row["#"]
@@ -1001,7 +1108,7 @@ def render(ctx):
                 if artifact_id and artifact_id.lower() not in {"nan", "none"}:
                     identity_bits.append(f"run {artifact_id[:8]}")
                 identity_txt = f" | {', '.join(identity_bits)}" if identity_bits else ""
-                return f"#{rank} = {model_name} (ID: {model_id_val}){identity_txt}{score_txt}"
+                return f"#{rank} = {model_name} | {row.get('Repeat Count', 1)} repeats (ID: {model_id_val}){identity_txt}{score_txt}"
 
             # Keep this tab synced to the model selected in Quick Model Selection when possible.
             canonical_key = st.session_state.get("selected_model_selection_key")
@@ -1018,13 +1125,36 @@ def render(ctx):
 
             st.divider()
             st.subheader("📊 Top-N Inference Performance")
+            max_top_n_models = max(1, int(len(inference_model_df)))
+            top_n_preference_key = "inference_top_n_models_preference"
+            top_n_widget_key = "inference_top_n_models_widget"
+            try:
+                requested_top_n = int(st.session_state.get(top_n_preference_key, 5))
+            except (TypeError, ValueError):
+                requested_top_n = 5
+            requested_top_n = min(max(requested_top_n, 1), max_top_n_models)
+            st.session_state[top_n_preference_key] = requested_top_n
+            try:
+                widget_top_n = int(st.session_state.get(top_n_widget_key, requested_top_n))
+            except (TypeError, ValueError):
+                widget_top_n = requested_top_n
+            st.session_state[top_n_widget_key] = min(max(widget_top_n, 1), max_top_n_models)
+
+            def _remember_top_n_models():
+                st.session_state[top_n_preference_key] = int(st.session_state[top_n_widget_key])
+
             top_n_models = st.number_input(
                 "Number of top models to include",
                 min_value=1,
-                max_value=int(len(inference_model_df)),
-                value=min(5, int(len(inference_model_df))),
+                max_value=max_top_n_models,
                 step=1,
-                key="inference_top_n_models",
+                key=top_n_widget_key,
+                on_change=_remember_top_n_models,
+                help=(
+                    "Requested number of ranked models. This choice is retained across app reruns. "
+                    "Models without loadable artifacts or a provably leakage-safe split are reported "
+                    "and excluded, but they do not change this requested value."
+                ),
             )
             top_n_candidate_df = inference_model_df.head(int(top_n_models)).copy()
             loadable_mask = top_n_candidate_df.apply(
@@ -1033,6 +1163,10 @@ def render(ctx):
             )
             skipped_unloadable = int((~loadable_mask).sum())
             top_n_model_df = top_n_candidate_df[loadable_mask].copy()
+            st.caption(
+                f"Requested Top-N: {int(top_n_models)} | ranked candidates considered: "
+                f"{len(top_n_candidate_df)} | loadable artifacts: {len(top_n_model_df)}"
+            )
             if skipped_unloadable:
                 st.caption(
                     f"Skipped {skipped_unloadable} Top-N model(s) without loadable model artifacts "
@@ -1672,34 +1806,165 @@ def render(ctx):
                 value=False,
                 key="inference_force_all_top_models",
             )
+            stored_predictions = st.session_state.get("inference_topn_repeat_predictions")
+            if stored_predictions:
+                prediction_table = pd.DataFrame(stored_predictions)
+                st.subheader("Last completed Top-N own-test-fold predictions")
+                st.dataframe(_arrow_safe_dataframe(prediction_table), use_container_width=True, hide_index=True)
+                st.download_button("Download Top-N repeat predictions", prediction_table.to_csv(index=False),
+                                   "topn_repeat_test_predictions.csv", "text/csv", key="download_topn_repeat_predictions")
+            previous_run_summary = st.session_state.get("inference_topn_repeat_run_summary")
+            if previous_run_summary:
+                if int(previous_run_summary.get("successful", 0)):
+                    st.success(previous_run_summary.get("message", ""))
+                else:
+                    st.error(previous_run_summary.get("message", ""))
+                previous_issues = previous_run_summary.get("issues") or []
+                if previous_issues:
+                    st.warning("Prediction issues from the last run (first 100 shown):")
+                    st.dataframe(
+                        _arrow_safe_dataframe(pd.DataFrame(previous_issues[:100])),
+                        use_container_width=True,
+                        hide_index=True,
+                    )
+
+            # Top-N denotes hyperparameter configurations. Each configuration must be
+            # evaluated with all five repeated-holdout models, never a single lucky repeat.
+            top_n_repeat_configs = []
+            incomplete_top_n_configs = []
+            seen_config_signatures = set()
+            for _, config_row in top_n_model_df.iterrows():
+                config_dict = config_row.drop(labels=["_selection_key"], errors="ignore").to_dict()
+                signature = tuple(
+                    _row_group_value(config_dict, keys)
+                    for keys in (
+                        ("Task", "task"),
+                        ("Trial", "trial_index", "Optuna Trial"),
+                        ("Support", "Scenario", "Fraction", "Calibration Fraction"),
+                        ("Variant", "Architecture", "Model Name"),
+                        ("exp ID", "exp_id", "Experiment"),
+                    )
+                )
+                if signature in seen_config_signatures:
+                    continue
+                seen_config_signatures.add(signature)
+                repeat_peers, missing_repeats = _repeat_ensemble_model_rows(
+                    inference_model_df, config_dict, expected_repeats=5
+                )
+                config_rank = config_dict.get("#", len(top_n_repeat_configs) + 1)
+                if missing_repeats or len(repeat_peers) != 5:
+                    incomplete_top_n_configs.append({
+                        "Configuration": f"#{config_rank}",
+                        "Trial": config_dict.get("Trial", config_dict.get("trial_index")),
+                        "Support": config_dict.get("Support", config_dict.get("Scenario")),
+                        "Missing repeats": ", ".join(f"R{repeat}" for repeat in missing_repeats),
+                    })
+                    continue
+                repeat_jobs = []
+                config_valid = True
+                for _, peer_row in repeat_peers.iterrows():
+                    peer_dict = peer_row.drop(labels=["_selection_key"], errors="ignore").to_dict()
+                    repeat_number = int(peer_dict["_ensemble_repeat"])
+                    peer_args = args_from_inference_row(args, peer_dict)
+                    # KNN/embedding heads need train encodings at inference time.  Older
+                    # runs do not always retain that cache, but they do retain the saved
+                    # encoder.  Permit the normal deterministic cache rebuild instead of
+                    # silently skipping every test image when the cache is absent.
+                    peer_args.allow_inference_reencode = True
+                    peer_head_config = _best_head_config_for_args_global(peer_args)
+                    _set_classifier_head_on_args_global(peer_args, peer_head_config)
+                    peer_images, peer_split_map, _peer_infos, peer_error = (
+                        filter_paths_to_unseen_evaluation(inference_images, peer_args)
+                    )
+                    if peer_error:
+                        incomplete_top_n_configs.append({
+                            "Configuration": f"#{config_rank}",
+                            "Trial": config_dict.get("Trial", config_dict.get("trial_index")),
+                            "Support": config_dict.get("Support", config_dict.get("Scenario")),
+                            "Missing repeats": f"R{repeat_number}: {peer_error}",
+                        })
+                        config_valid = False
+                        break
+                    peer_test_images = [
+                        path for path in peer_images
+                        if peer_split_map.get(os.path.basename(path).casefold()) == "test"
+                    ]
+                    if not peer_test_images:
+                        incomplete_top_n_configs.append({
+                            "Configuration": f"#{config_rank}",
+                            "Trial": config_dict.get("Trial", config_dict.get("trial_index")),
+                            "Support": config_dict.get("Support", config_dict.get("Scenario")),
+                            "Missing repeats": f"R{repeat_number}: no test images in split manifest",
+                        })
+                        config_valid = False
+                        break
+                    repeat_jobs.append(
+                        (repeat_number, peer_dict, peer_args, peer_head_config, peer_test_images)
+                    )
+                if config_valid and len(repeat_jobs) == 5:
+                    top_n_repeat_configs.append((config_rank, config_dict, repeat_jobs))
+
+            # Benchmark every repeated-holdout model on its own untouched test fold.
+            # Test images intentionally differ across repeats; no cross-repeat
+            # intersection or probability averaging is performed in this workflow.
+            top_n_repeat_workload = sum(
+                len(repeat_test_images)
+                for _rank, _config, repeat_jobs in top_n_repeat_configs
+                for _repeat, _row, _args, _head, repeat_test_images in repeat_jobs
+            )
+            top_n_repeat_images = list(dict.fromkeys(
+                path
+                for _rank, _config, repeat_jobs in top_n_repeat_configs
+                for _repeat, _row, _args, _head, repeat_test_images in repeat_jobs
+                for path in repeat_test_images
+            ))
+            if incomplete_top_n_configs:
+                st.warning(
+                    "Incomplete Top-N configurations are excluded: every hyperparameter "
+                    "configuration must have loadable R1–R5 models."
+                )
+                st.dataframe(
+                    _arrow_safe_dataframe(pd.DataFrame(incomplete_top_n_configs)),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+            if top_n_repeat_configs:
+                per_repeat_counts = [
+                    len(repeat_test_images)
+                    for _rank, _config, repeat_jobs in top_n_repeat_configs
+                    for _repeat, _row, _args, _head, repeat_test_images in repeat_jobs
+                ]
+                st.info(
+                    f"Top-N repeat workload: {len(top_n_repeat_configs)} configurations × "
+                    f"5 repeat-specific test folds = {top_n_repeat_workload} predictions "
+                    f"({min(per_repeat_counts)}–{max(per_repeat_counts)} test images per fold)."
+                )
             if st.button(
-                "▶️ Compute inference for valid + test images × selected top models",
+                "▶️ Compute each Top-N configuration on every repeat's own test fold",
                 key="inference_run_all_top_models",
-                disabled=top_n_model_df.empty or not top_n_inference_images,
+                disabled=not top_n_repeat_configs or top_n_repeat_workload == 0,
             ):
                 from otitenet.app.analysis import clear_embedding_classifier_cache_for_args, run_analysis_on_file
-                total_jobs = int(len(top_n_inference_images) * len(top_n_model_df))
+                total_jobs = int(top_n_repeat_workload)
                 progress = st.progress(0)
                 status_placeholder = st.empty()
                 done_jobs = 0
+                successful_jobs = 0
+                skipped_jobs = []
+                failed_jobs = []
                 try:
-                    for _, batch_model_row in top_n_model_df.iterrows():
-                        batch_model_dict = batch_model_row.drop(labels=["_selection_key"], errors="ignore").to_dict()
-                        batch_model_args = args_from_inference_row(args, batch_model_dict)
-                        # Bulk inference must not re-encode the training split in this tab.
-                        # Missing train_encodings.npz should be fixed in artifacts/training instead.
-                        batch_model_args.allow_inference_reencode = False
-                        # Use the best learned-embedding classification head for this model,
-                        # unless the selected sidebar model/head overrides it elsewhere.
-                        batch_head_config = _best_head_config_for_args_global(batch_model_args)
-                        _set_classifier_head_on_args_global(batch_model_args, batch_head_config)
+                    executed_model_rows = []
+                    completed_predictions = []
+                    for config_index, (config_rank, config_dict, repeat_jobs) in enumerate(top_n_repeat_configs, start=1):
+                      for repeat_number, batch_model_dict, batch_model_args, batch_head_config, repeat_test_images in repeat_jobs:
+                        executed_model_rows.append(batch_model_dict)
                         if force_all_models_inference:
                             if clear_embedding_classifier_cache_for_args(batch_model_args, head_config=batch_head_config):
                                 st.caption(
                                     f"Cleared cached classifier for {batch_model_args.model_name} "
                                     f"({_head_config_label_global(batch_head_config)})."
                                 )
-                        batch_filenames = [os.path.basename(img) for img in top_n_inference_images]
+                        batch_filenames = [os.path.basename(img) for img in repeat_test_images]
                         if force_all_models_inference and batch_filenames:
                             deleted = _delete_existing_results_for_model_row(
                                 cursor,
@@ -1711,10 +1976,12 @@ def render(ctx):
                             )
                             if deleted:
                                 st.caption(f"Deleted {deleted} existing stored inference rows before recompute.")
-                        for img_path in top_n_inference_images:
+                        for repeat_image_index, img_path in enumerate(repeat_test_images, start=1):
                             img_name = os.path.basename(img_path)
                             model_label = (
-                                f"#{batch_model_dict.get('#', '?')} "
+                                f"config {config_index}/{len(top_n_repeat_configs)} "
+                                f"(rank #{config_rank}) | R{repeat_number}/5 | "
+                                f"test {repeat_image_index}/{len(repeat_test_images)} | "
                                 f"{batch_model_args.model_name} "
                                 f"{_head_config_label_global(batch_head_config)}"
                             )
@@ -1730,7 +1997,7 @@ def render(ctx):
                             with open(img_path, "rb") as f:
                                 image_bytes = f.read()
                             try:
-                                run_analysis_on_file(
+                                batch_result = run_analysis_on_file(
                                     img_name,
                                     image_bytes,
                                     batch_model_args,
@@ -1745,26 +2012,81 @@ def render(ctx):
                             except Exception as e:
                                 # Check if this is a skip error (missing embeddings)
                                 if "SkipModelError" in type(e).__name__ or "embeddings" in str(e).lower() or "train encodings" in str(e).lower():
-                                    st.caption(f"⚠️ Skipped {model_label} for {img_name} (embeddings not available)")
+                                    skipped_jobs.append({
+                                        "Configuration": f"#{config_rank}",
+                                        "Repeat": f"R{repeat_number}",
+                                        "Image": img_name,
+                                        "Reason": str(e),
+                                    })
                                     done_jobs += 1
                                     continue
                                 else:
-                                    # Re-raise other exceptions
-                                    raise
+                                    failed_jobs.append({
+                                        "Configuration": f"#{config_rank}",
+                                        "Repeat": f"R{repeat_number}",
+                                        "Image": img_name,
+                                        "Reason": str(e),
+                                    })
+                                    done_jobs += 1
+                                    continue
+                            prediction, confidence, result_path, _existing, _gradcam = normalize_analysis_result(batch_result)
+                            completed_predictions.append({
+                                "Configuration": str(config_rank), "Repeat": int(repeat_number),
+                                "Filename": img_name, "Split": "test", "Prediction": prediction,
+                                "Confidence": confidence, "Ground Truth": inference_ground_truth(img_name, inference_dir),
+                                "Checkpoint": str(getattr(batch_model_args, "log_path", "")),
+                                "Result Path": str(result_path),
+                            })
+                            st.session_state["inference_topn_repeat_predictions"] = completed_predictions
+                            successful_jobs += 1
                             done_jobs += 1
                             progress.progress(min(1.0, done_jobs / max(total_jobs, 1)))
+                    executed_models_df = pd.DataFrame(executed_model_rows)
+                    executed_model_ids = [
+                        model_id for model_id in (
+                            _row_registry_model_id(row) for row in executed_model_rows
+                        ) if model_id is not None
+                    ]
                     refreshed_df = _fetch_latest_inference_results_for_models(
-                        top_n_model_ids, top_n_model_df, image_paths=top_n_inference_images
+                        executed_model_ids, executed_models_df, image_paths=top_n_repeat_images
                     )
-                    _complete_results, _complete_models, _incomplete_after_run = _complete_top_n_model_results(
-                        refreshed_df,
-                        top_n_model_df,
-                        [os.path.basename(img) for img in top_n_inference_images],
-                        base_args=args,
-                    )
+                    _incomplete_after_run = []
+                    for _rank, _config, repeat_jobs in top_n_repeat_configs:
+                        for _repeat, model_row, _model_args, _head, repeat_test_images in repeat_jobs:
+                            _results, _models, incomplete = _complete_top_n_model_results(
+                                refreshed_df,
+                                pd.DataFrame([model_row]),
+                                [os.path.basename(img) for img in repeat_test_images],
+                                base_args=args,
+                            )
+                            _incomplete_after_run.extend(incomplete)
                     st.session_state["inference_topn_last_incomplete"] = _incomplete_after_run
-                    status_placeholder.success(f"Computed inference for {done_jobs} image/model jobs.")
-                    st.success(f"Computed inference for {done_jobs} image/model jobs.")
+                    run_summary = (
+                        f"Top-N inference finished: {successful_jobs} successful, "
+                        f"{len(skipped_jobs)} skipped, {len(failed_jobs)} failed "
+                        f"({done_jobs}/{total_jobs} jobs attempted)."
+                    )
+                    issue_rows = skipped_jobs + failed_jobs
+                    st.session_state["inference_topn_repeat_run_summary"] = {
+                        "message": run_summary,
+                        "successful": successful_jobs,
+                        "skipped": len(skipped_jobs),
+                        "failed": len(failed_jobs),
+                        "issues": issue_rows[:100],
+                    }
+                    if successful_jobs:
+                        status_placeholder.success(run_summary)
+                        st.success(run_summary)
+                    else:
+                        status_placeholder.error(run_summary)
+                        st.error(run_summary)
+                    if issue_rows:
+                        st.warning("Prediction issues (first 100 shown):")
+                        st.dataframe(
+                            _arrow_safe_dataframe(pd.DataFrame(issue_rows[:100])),
+                            use_container_width=True,
+                            hide_index=True,
+                        )
                     if _incomplete_after_run:
                         st.warning(
                             "Some Top-N models are still incomplete after recompute. "
@@ -1853,8 +2175,11 @@ def render(ctx):
                 details_txt = f" | {details}" if details else ""
                 head_label_map[option_key] = f"{label} ({cfg}){n_aug_txt}{score_txt}{details_txt}"
 
+            if not head_entries and selected_model_dict.get('Repeat Count', 1) > 1:
+                st.warning("No common head has complete validation scores across all repeats yet.")
+                return
             default_head_config = _best_head_config_for_args_global(model_args)
-            if selected_model_key == st.session_state.get("selected_model_selection_key") and st.session_state.get("sidebar_classification_head_config"):
+            if selected_model_dict.get("Repeat Count", 1) <= 1 and selected_model_key == st.session_state.get("selected_model_selection_key") and st.session_state.get("sidebar_classification_head_config"):
                 default_head_config = str(st.session_state.get("sidebar_classification_head_config"))
             preferred_n_aug = getattr(model_args, "n_aug", None)
             default_head_option = next(
@@ -1962,7 +2287,7 @@ def render(ctx):
                             continue
 
                         try:
-                            _, image_tensor = get_image(image_path, size=image_size, normalize=model_args.normalize)
+                            _, image_tensor = get_image(image_path, size=image_size, normalize=model_args.normalize, base_size=int(getattr(model_args, "base_resize_size", 64)))
                             out_path = _safe_generate_gradcam_for_prediction(
                                 filename,
                                 model_args,
@@ -1990,6 +2315,224 @@ def render(ctx):
                 selected_model_results_df=selected_model_existing_df,
             )
 
+            st.divider()
+            st.subheader("🔁 Five-repeat probability ensemble")
+            previous_ensemble = st.session_state.get("inference_repeat_ensemble_results")
+            if previous_ensemble:
+                previous_frame = pd.DataFrame(previous_ensemble)
+                st.caption("Last successful repeat ensemble (retained across page reruns)")
+                st.dataframe(_arrow_safe_dataframe(previous_frame), use_container_width=True, hide_index=True)
+                st.download_button("Download repeat ensemble predictions", previous_frame.to_csv(index=False),
+                                   "repeat_ensemble_predictions.csv", "text/csv", key="repeat_ensemble_download")
+            st.caption(
+                "The same image is evaluated by repeat models R1–R5. Per-model class probabilities "
+                "are retained. Choose class-wise mean probabilities or the most confident repeat. "
+                "Only images held out from every member are eligible for this benchmark."
+            )
+            repeat_aggregation = st.selectbox(
+                "Repeat aggregation", ["mean_probability", "highest_confidence"],
+                format_func=lambda x: "Mean class probabilities (default)" if x == "mean_probability" else "Highest-confidence repeat per image",
+                key="inference_repeat_aggregation",
+            )
+            st.caption("Highest-confidence mode selects one repeat's full probability vector per image; it is not a calibrated confidence guarantee.")
+            repeat_model_df, missing_repeat_models = _repeat_ensemble_model_rows(
+                inference_model_df,
+                selected_model_dict,
+                expected_repeats=5,
+            )
+            repeat_model_args = []
+            common_repeat_names = None
+            repeat_split_maps = {}
+            repeat_model_errors = []
+            for _, repeat_model_row in repeat_model_df.iterrows():
+                repeat_row = repeat_model_row.to_dict()
+                repeat_number = int(repeat_row["_ensemble_repeat"])
+                try:
+                    repeat_args = args_from_inference_row(args, repeat_row)
+                    _set_classifier_head_on_args_global(repeat_args, selected_head_config)
+                    if selected_head_n_aug is not None:
+                        repeat_args.n_aug = int(float(str(selected_head_n_aug)))
+                    repeat_images, repeat_split_map, repeat_infos_path, repeat_error = (
+                        filter_paths_to_unseen_evaluation(inference_images, repeat_args)
+                    )
+                    if repeat_error:
+                        repeat_model_errors.append(f"R{repeat_number}: {repeat_error}")
+                        continue
+                    repeat_names = {os.path.basename(path).casefold() for path in repeat_images}
+                    common_repeat_names = (
+                        repeat_names
+                        if common_repeat_names is None
+                        else common_repeat_names.intersection(repeat_names)
+                    )
+                    repeat_split_maps[repeat_number] = repeat_split_map
+                    repeat_model_args.append((repeat_number, repeat_row, repeat_args, repeat_infos_path))
+                except Exception as exc:
+                    repeat_model_errors.append(f"R{repeat_number}: {exc}")
+
+            repeat_ensemble_images = [
+                path for path in inference_images
+                if common_repeat_names is not None
+                and os.path.basename(path).casefold() in common_repeat_names
+            ]
+            if missing_repeat_models:
+                st.warning(
+                    "The five-repeat ensemble is unavailable for this selection. Missing loadable "
+                    f"repeat model(s): {', '.join(f'R{repeat}' for repeat in missing_repeat_models)}."
+                )
+            elif repeat_model_errors:
+                st.warning("Some repeat models failed leakage validation: " + " | ".join(repeat_model_errors))
+            elif len(repeat_model_args) != 5:
+                st.warning(f"Expected 5 usable repeat models, found {len(repeat_model_args)}.")
+            elif not repeat_ensemble_images:
+                st.warning(
+                    "No image is proven unseen by all five repeat models. The ensemble fails closed "
+                    "to prevent training-set leakage."
+                )
+            else:
+                repeat_audit_rows = []
+                for repeat_number, repeat_row, _repeat_args, repeat_infos_path in repeat_model_args:
+                    repeat_audit_rows.append({
+                        "Repeat": f"R{repeat_number}",
+                        "Model ID": repeat_row.get("Model ID"),
+                        "Trial": repeat_row.get("Trial", repeat_row.get("trial_index")),
+                        "Support": repeat_row.get("Support", repeat_row.get("Scenario")),
+                        "Model": repeat_row.get("Model Name"),
+                        "Split manifest": repeat_infos_path,
+                    })
+                st.success(
+                    f"Found all five repeat models and {len(repeat_ensemble_images)} image(s) "
+                    "that are unseen by every model."
+                )
+                st.dataframe(
+                    _arrow_safe_dataframe(pd.DataFrame(repeat_audit_rows)),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+
+            ensemble_force_reanalyze = st.checkbox(
+                "Force re-analyze all five repeat models",
+                value=False,
+                key="inference_five_repeat_force_reanalyze",
+            )
+
+            if st.button(
+                "▶️ Run inference with all 5 repeat models",
+                key="inference_run_five_repeat_ensemble",
+                disabled=(
+                    bool(missing_repeat_models)
+                    or bool(repeat_model_errors)
+                    or len(repeat_model_args) != 5
+                    or not repeat_ensemble_images
+                ),
+            ):
+                try:
+                    from otitenet.app.analysis import run_analysis_on_file
+
+                    ensemble_rows = []
+                    total_jobs = len(repeat_ensemble_images) * len(repeat_model_args)
+                    completed_jobs = 0
+                    progress = st.progress(0)
+                    status_placeholder = st.empty()
+                    for img_path in repeat_ensemble_images:
+                        img_name = os.path.basename(img_path)
+                        with open(img_path, "rb") as image_handle:
+                            image_bytes = image_handle.read()
+                        per_model_probabilities = {}
+                        per_model_predictions = {}
+                        score_dicts = []
+                        for repeat_number, repeat_row, repeat_args, _infos_path in repeat_model_args:
+                            _report_inference_progress(
+                                status_placeholder,
+                                progress,
+                                "Five-repeat ensemble inference",
+                                completed_jobs,
+                                total_jobs,
+                                f"R{repeat_number} {repeat_row.get('Model Name', '')}",
+                                img_name,
+                            )
+                            repeat_args.require_class_probabilities = True
+                            repeat_args.allow_inference_reencode = True
+                            analysis_result = run_analysis_on_file(
+                                img_name,
+                                image_bytes,
+                                repeat_args,
+                                cursor,
+                                conn,
+                                force_reanalyze=ensemble_force_reanalyze,
+                                show_validation_metrics=False,
+                                quiet=True,
+                            )
+                            pred_label, _confidence, _log_path, _existing, _gradcam = normalize_analysis_result(
+                                analysis_result
+                            )
+                            class_scores = (
+                                analysis_result[5]
+                                if isinstance(analysis_result, (tuple, list))
+                                and len(analysis_result) > 5
+                                and isinstance(analysis_result[5], dict)
+                                else {}
+                            )
+                            numeric_scores = {}
+                            for label, value in class_scores.items():
+                                try:
+                                    numeric_scores[str(label)] = float(value)
+                                except (TypeError, ValueError):
+                                    continue
+                            if not numeric_scores:
+                                raise ValueError(
+                                    f"R{repeat_number} returned no class probabilities for {img_name}"
+                                )
+                            per_model_probabilities[f"R{repeat_number}"] = numeric_scores
+                            per_model_predictions[f"R{repeat_number}"] = pred_label
+                            score_dicts.append(numeric_scores)
+                            completed_jobs += 1
+                            progress.progress(min(1.0, completed_jobs / max(total_jobs, 1)))
+
+                        from otitenet.app.services.repeat_ensemble import aggregate_probabilities
+                        mean_scores = aggregate_probabilities(score_dicts, repeat_aggregation)
+                        ensemble_prediction = max(mean_scores, key=mean_scores.get)
+                        ensemble_confidence = mean_scores[ensemble_prediction]
+                        ground_truth = inference_ground_truth(img_name, inference_dir)
+                        result_row = {
+                            "Filename": img_name,
+                            "Ground Truth": ground_truth,
+                            "Ensemble Prediction": ensemble_prediction,
+                            "Correct": labels_match(ensemble_prediction, ground_truth),
+                            "Ensemble Confidence": float(ensemble_confidence),
+                            "Aggregation": repeat_aggregation,
+                            "Per-model predictions": json.dumps(per_model_predictions, sort_keys=True),
+                            "Per-model probabilities": json.dumps(per_model_probabilities, sort_keys=True),
+                        }
+                        for label, probability in mean_scores.items():
+                            result_row[f"Mean Probability {label}"] = float(probability)
+                        ensemble_rows.append(result_row)
+
+                    st.session_state["inference_repeat_ensemble_results"] = ensemble_rows
+                    ensemble_df = pd.DataFrame(ensemble_rows)
+                    status_placeholder.success(
+                        f"Completed {total_jobs} predictions: {len(repeat_ensemble_images)} images × 5 models."
+                    )
+                    st.subheader("Five-repeat ensemble results")
+                    st.dataframe(
+                        _arrow_safe_dataframe(ensemble_df),
+                        use_container_width=True,
+                        hide_index=True,
+                    )
+                    _show_inference_score_comparison(
+                        ensemble_df.rename(columns={"Ensemble Prediction": "Prediction"}),
+                        decision_col="Prediction",
+                    )
+                    _plot_one_vs_rest_roc(
+                        ensemble_df,
+                        f"Five-repeat {repeat_aggregation} ROC curves",
+                        score_prefix="Mean Probability ",
+                        prediction_col="Ensemble Prediction",
+                    )
+                except Exception as exc:
+                    st.error(f"Five-repeat ensemble inference failed: {exc}")
+                    import traceback
+                    st.error(traceback.format_exc())
+
             # Button to launch inference on all images
             st.divider()
             st.subheader("🚀 Launch Inference")
@@ -2003,10 +2546,13 @@ def render(ctx):
                 key="inference_force_reanalyze",
             )
 
+            single_repeat_diagnostic = st.checkbox(
+                "Enable single-repeat diagnostic (not the selected repeat ensemble)",
+                value=False, key="enable_single_repeat_diagnostic")
             if st.button(
-                "▶️ Run Inference on Valid + Test Images",
+                "Diagnostic only: run ONE repeat on its Valid + Test images",
                 key="inference_run_all",
-                disabled=bool(selected_split_error) or not selected_inference_images,
+                disabled=bool(selected_split_error) or not selected_inference_images or not single_repeat_diagnostic,
             ):
                 with st.spinner(f"Running inference on {len(selected_inference_images)} valid + test images with {model_name}..."):
                     try:
